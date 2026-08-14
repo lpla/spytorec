@@ -27,16 +27,21 @@ share/python-wheels/
 *.manifest
 *.spec
 # SpytoRec specific
-config.ini # Users should create their own, or it's created interactively
-Recordings/ # Users' output directory, should not be in repo
-spytorec_metadata.jsonl # Log file, specific to user's recordings
-*.rewrite_temp # Temporary files from rewrite process
-*_cover.jpg # Temporary cover art files
-spyto_system.log # Runtime system log
-spyto_system.log.* # Rotated system logs
-spyto_ffmpeg.log # FFmpeg process log
-spyto.lock # Process lock file
-.tmp_*.flac # Temporary recording files
+# User-specific configuration (may contain credentials)
+config.ini
+# User recordings
+Recordings/
+# Per-user metadata and runtime files
+spytorec_metadata.jsonl
+*.rewrite_temp
+*_cover.jpg
+spyto_system.log
+spyto_system.log.*
+spyto_ffmpeg.log
+spyto.lock
+.tmp_*.flac
+.tmp_*.m4a
+.tmp_*.mp3
 
 # IDE / Editor specific
 .vscode/

@@ -55,6 +55,7 @@ import time
 import argparse
 import subprocess
 import re
+import json
 import queue
 from collections import deque
 import threading
@@ -66,7 +67,6 @@ import signal
 import shutil
 import atexit
 from contextlib import contextmanager
-from datetime import datetime
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Optional, Dict, Any, Tuple, List, Union
@@ -78,6 +78,7 @@ try:
     from mutagen.flac import FLAC, Picture
     from mutagen.mp3 import MP3
     from mutagen.id3 import ID3, TIT2, TPE1, TALB, TYER, TRCK, APIC
+    from mutagen.mp4 import MP4, MP4Cover
     from spotipy import Spotify
     from spotipy.oauth2 import SpotifyOAuth
     from spotipy.exceptions import SpotifyException
@@ -87,7 +88,6 @@ try:
     from rich.live import Live
     from rich.table import Table
     from rich.progress_bar import ProgressBar
-    from rich.spinner import Spinner
 except ImportError as e:
     print(f"CRITICAL: Missing library: {e}\nPlease install required packages: pip install sounddevice numpy mutagen spotipy rich requests")
     sys.exit(1)
@@ -152,6 +152,7 @@ LOCK_FILE_PATH = BASE_DIR / "spyto.lock"
 MAX_RETRIES = 3
 RETRY_DELAY = 1.0
 HEARTBEAT_TIMEOUT = 5.0
+FILE_STALL_TIMEOUT = 30.0
 MAX_COVER_ART_BYTES = 2 * 1024 * 1024  # 2 MB safety cap for album art
 
 console = Console()
@@ -170,12 +171,13 @@ STATE_SKIPPED = 'Skipped'
 VALID_STATE_TRANSITIONS = {
     STATE_INIT: {STATE_IDLE, STATE_ERROR},
     STATE_IDLE: {STATE_MONITORING, STATE_ERROR},
-    STATE_MONITORING: {STATE_RECORDING, STATE_IDLE, STATE_ERROR},
+    STATE_MONITORING: {STATE_RECORDING, STATE_SKIPPED, STATE_IDLE, STATE_ERROR},
     STATE_RECORDING: {STATE_SWITCHING, STATE_STOPPING, STATE_ERROR, STATE_RECOVERING},
-    STATE_SWITCHING: {STATE_RECORDING, STATE_IDLE, STATE_ERROR},
+    STATE_SWITCHING: {STATE_RECORDING, STATE_SKIPPED, STATE_IDLE, STATE_ERROR},
     STATE_STOPPING: {STATE_IDLE, STATE_ERROR},
     STATE_ERROR: {STATE_RECOVERING, STATE_IDLE},
-    STATE_RECOVERING: {STATE_IDLE, STATE_MONITORING, STATE_ERROR}
+    STATE_RECOVERING: {STATE_IDLE, STATE_MONITORING, STATE_ERROR},
+    STATE_SKIPPED: {STATE_RECORDING, STATE_IDLE, STATE_ERROR}
 }
 
 # --- Thread-Safe Shared State ---
@@ -218,14 +220,174 @@ def get_ffmpeg_input_format() -> str:
     else:
         return 'pulse'
 
-def get_ffmpeg_device_arg(device_name: str) -> str:
-    """Returns the correctly formatted device argument for the current platform."""
+def list_avfoundation_audio_devices(ffmpeg_path: str = 'ffmpeg') -> Dict[str, str]:
+    """Return AVFoundation audio device names mapped to their FFmpeg arguments.
+
+    PortAudio (used by sounddevice) and AVFoundation maintain independent device
+    indices.  FFmpeg's AVFoundation input also does not accept an audio device
+    name directly, so the current list must be queried and matched by name.
+    """
+    try:
+        result = subprocess.run(
+            [ffmpeg_path, '-hide_banner', '-f', 'avfoundation',
+             '-list_devices', 'true', '-i', ''],
+            capture_output=True,
+            text=True,
+            errors='replace',
+            timeout=10
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise RuntimeError(f"Could not query AVFoundation devices: {exc}") from exc
+
+    devices = {}
+    in_audio_section = False
+    for line in result.stderr.splitlines():
+        if 'AVFoundation audio devices:' in line:
+            in_audio_section = True
+            continue
+        if not in_audio_section:
+            continue
+
+        match = re.search(r'\]\s+\[(\d+)\]\s+(.+?)\s*$', line)
+        if match:
+            devices[match.group(2)] = f":{match.group(1)}"
+
+    if not devices:
+        raise RuntimeError("FFmpeg did not report any AVFoundation audio devices")
+    return devices
+
+
+def get_ffmpeg_device_arg(device_name: str, ffmpeg_path: str = 'ffmpeg') -> str:
+    """Return the correctly formatted FFmpeg input device argument."""
     if os.name == 'nt':
         return f"audio={device_name}"
     elif sys.platform == 'darwin':
-        return device_name
+        if re.fullmatch(r':\d+', device_name):
+            return device_name
+
+        devices = list_avfoundation_audio_devices(ffmpeg_path)
+        if device_name in devices:
+            return devices[device_name]
+
+        # Device names should normally be exact. This fallback handles harmless
+        # case differences without risking a fuzzy match to the wrong input.
+        folded_name = device_name.casefold()
+        matches = [arg for name, arg in devices.items() if name.casefold() == folded_name]
+        if len(matches) == 1:
+            return matches[0]
+
+        available = ', '.join(devices)
+        raise RuntimeError(
+            f"Audio device '{device_name}' was not found by FFmpeg. "
+            f"Available AVFoundation inputs: {available}"
+        )
     else:
         return device_name
+
+
+def ffmpeg_has_encoder(ffmpeg_path: str, encoder_name: str) -> bool:
+    """Return whether an audio encoder is available in the selected FFmpeg."""
+    try:
+        result = subprocess.run(
+            [ffmpeg_path, '-hide_banner', '-encoders'],
+            capture_output=True,
+            text=True,
+            errors='replace',
+            timeout=10
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+    for line in result.stdout.splitlines():
+        fields = line.split()
+        if len(fields) >= 2 and fields[0].startswith('A') and fields[1] == encoder_name:
+            return True
+    return False
+
+
+def select_aac_encoder(ffmpeg_path: str = 'ffmpeg') -> str:
+    """Select the best available AAC-LC encoder, preferring AudioToolbox."""
+    if sys.platform == 'darwin' and ffmpeg_has_encoder(ffmpeg_path, 'aac_at'):
+        return 'aac_at'
+    if ffmpeg_has_encoder(ffmpeg_path, 'aac'):
+        return 'aac'
+    raise RuntimeError("FFmpeg does not provide an AAC encoder required for M4A output")
+
+
+class MacOSSpotifyClient:
+    """Small Spotify playback adapter backed by the macOS Spotify app.
+
+    This keeps the recorder usable on macOS without Spotify developer API
+    credentials. It exposes the subset of Spotipy's playback response consumed
+    by the recording loop.
+    """
+
+    _PLAYBACK_SCRIPT = r'''
+var spotify = Application("Spotify");
+var track = spotify.currentTrack();
+JSON.stringify({
+    state: String(spotify.playerState()),
+    position: spotify.playerPosition(),
+    name: track.name(),
+    artist: track.artist(),
+    album: track.album(),
+    duration: track.duration(),
+    trackNumber: track.trackNumber(),
+    discNumber: track.discNumber(),
+    spotifyUrl: track.spotifyUrl(),
+    artworkUrl: track.artworkUrl()
+});
+'''
+
+    def current_user(self) -> Dict[str, str]:
+        return {'display_name': 'Spotify for macOS'}
+
+    def current_playback(self) -> Optional[Dict[str, Any]]:
+        try:
+            result = subprocess.run(
+                ['osascript', '-l', 'JavaScript', '-e', self._PLAYBACK_SCRIPT],
+                capture_output=True,
+                text=True,
+                errors='replace',
+                timeout=5
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise RuntimeError(f"Could not query the Spotify app: {exc}") from exc
+
+        if result.returncode != 0:
+            detail = result.stderr.strip() or 'unknown AppleScript error'
+            raise RuntimeError(f"Could not query the Spotify app: {detail}")
+
+        try:
+            data = json.loads(result.stdout)
+        except (TypeError, json.JSONDecodeError) as exc:
+            raise RuntimeError("Spotify returned invalid playback information") from exc
+
+        spotify_url = data.get('spotifyUrl') or ''
+        track_id = spotify_url.rsplit(':', 1)[-1] if spotify_url else ''
+        if not track_id or not data.get('name'):
+            return None
+
+        artwork_url = data.get('artworkUrl') or ''
+        images = [{'url': artwork_url}] if artwork_url else []
+        track = {
+            'id': track_id,
+            'name': data.get('name') or 'Unknown title',
+            'artists': [{'name': data.get('artist') or 'Unknown artist'}],
+            'album': {
+                'name': data.get('album') or 'Unknown album',
+                'release_date': '',
+                'images': images
+            },
+            'duration_ms': int(data.get('duration') or 1),
+            'track_number': int(data.get('trackNumber') or 0),
+            'disc_number': int(data.get('discNumber') or 1)
+        }
+        return {
+            'is_playing': data.get('state') == 'playing',
+            'progress_ms': int(float(data.get('position') or 0) * 1000),
+            'item': track
+        }
 
 
 
@@ -292,7 +454,7 @@ def file_lock(lock_path: Path, timeout: float = 5.0):
 DEFAULT_CONFIG = {
     'Recording': {
         'device_id': '', 'ffmpeg_name': '', 'sample_rate': '48000', 'bit_depth': '24',
-        'channels': '2', 'output_format': 'flac', 'output_directory': 'Recordings',
+        'channels': '2', 'output_format': 'm4a', 'output_directory': 'Recordings',
         'auto_start': 'false', 'overwrite_existing': 'false', 'force_safe_mode': 'false',
         'max_retries': '3', 'retry_delay': '1'
     },
@@ -443,26 +605,27 @@ def set_state(new_state: str, msg: str = "") -> bool:
 
     with state_lock:
         old_state = current_state
+        if new_state == old_state:
+            return False
+
         allowed_states = VALID_STATE_TRANSITIONS.get(old_state, set())
 
         if new_state not in allowed_states:
             logging.warning(f"Invalid state transition: {old_state} -> {new_state}")
             return False
 
-        if new_state != old_state:
-            logging.info(f"State: {old_state} -> {new_state} {f'[{msg}]' if msg else ''}")
-            current_state = new_state
+        logging.info(f"State: {old_state} -> {new_state} {f'[{msg}]' if msg else ''}")
+        current_state = new_state
 
-            if new_state == STATE_ERROR:
-                last_error_msg = msg
-                error_count += 1
-            elif new_state == STATE_RECOVERING:
-                error_count = max(0, error_count - 1)
-            elif new_state == STATE_IDLE:
-                error_count = 0
+        if new_state == STATE_ERROR:
+            last_error_msg = msg
+            error_count += 1
+        elif new_state == STATE_RECOVERING:
+            error_count = max(0, error_count - 1)
+        elif new_state == STATE_IDLE:
+            error_count = 0
 
-            return True
-        return False
+        return True
 
 
 def get_state() -> str:
@@ -515,7 +678,7 @@ def get_tail_logs(n: int = 4) -> str:
             read_size = min(file_size, 4096)
             f.seek(-read_size, 2)
             data = f.read().decode('utf-8', errors='replace')
-            lines = [l.strip() for l in data.split('\n') if l.strip()]
+            lines = [line.strip() for line in data.split('\n') if line.strip()]
             return '\n'.join(lines[-n:])
     except Exception:
         return "Waiting for logs..."
@@ -565,7 +728,7 @@ def send_webhook(message: str) -> None:
         logging.error(f"Failed to send webhook: {e}")
 
 
-def get_health_indicator(peak_level: float) -> str:
+def cleanup_resources() -> None:
     """Clean up all resources before exit."""
     global active_monitor_stream, ffmpeg_process
 
@@ -869,7 +1032,8 @@ def discover_hardware(ffmpeg_path: str) -> Tuple[str, int, int, int]:
 def watchdog_worker() -> None:
     """Monitors health of recording threads and FFmpeg."""
     last_sz = 0
-    stalled_count = 0
+    last_file_ref = None
+    last_growth_time = time.monotonic()
     no_heartbeat_count = 0
 
     while not stop_event.is_set():
@@ -901,18 +1065,27 @@ def watchdog_worker() -> None:
             # Check file growth
             if current_state_val == STATE_RECORDING and watchdog_file_ref and watchdog_file_ref.exists():
                 try:
+                    if watchdog_file_ref != last_file_ref:
+                        last_file_ref = watchdog_file_ref
+                        last_sz = -1
+                        last_growth_time = time.monotonic()
+
                     sz = watchdog_file_ref.stat().st_size
-                    if sz == last_sz and sz > 0:
-                        stalled_count += 1
-                        if stalled_count >= 3:
-                            logging.error("Recording file stalled for 6+ seconds, triggering recovery")
-                            set_state(STATE_ERROR, "Recording stalled")
-                            stalled_count = 0
-                    else:
-                        stalled_count = 0
+                    if sz != last_sz:
                         last_sz = sz
+                        last_growth_time = time.monotonic()
+                    elif sz > 0 and time.monotonic() - last_growth_time >= FILE_STALL_TIMEOUT:
+                        logging.error(
+                            f"Recording file stalled for {int(FILE_STALL_TIMEOUT)}+ seconds, "
+                            "triggering recovery"
+                        )
+                        set_state(STATE_ERROR, "Recording stalled")
                 except Exception as e:
                     logging.debug(f"File size check failed: {e}")
+            else:
+                last_file_ref = None
+                last_sz = 0
+                last_growth_time = time.monotonic()
 
         except Exception as e:
             logging.error(f"Watchdog error: {e}")
@@ -977,35 +1150,47 @@ def finalize(temp_file: Path, out_dir: Path, track_info: Dict, naming_format: st
 
         target_dir, final_path = get_final_path(out_dir, track_info, naming_format, output_format)
         target_dir.mkdir(parents=True, exist_ok=True)
+        year = (track_info['album'].get('release_date') or '')[:4]
+        track_no = str(track_info.get('track_number', 0)).zfill(2)
 
         # Handle existing files
         if final_path.exists():
             if not cfg['Recording'].getboolean('overwrite_existing'):
                 timestamp = int(time.time())
-                final_path = target_dir / f"{final_name}_{timestamp}.{output_format}"
+                final_path = target_dir / f"{final_path.stem}_{timestamp}.{output_format}"
                 logging.info(f"File exists, created: {final_path.name}")
             else:
                 logging.info(f"Overwriting existing file: {final_path.name}")
 
         if output_format == 'mp3':
-            year = track_info['album'].get('release_date', '0000')[:4]
-            track_no = str(track_info.get('track_number', 0)).zfill(2)
-
             audio = MP3(temp_file, ID3=ID3)
             if audio.tags is None:
                 audio.add_tags()
             audio.tags.add(TIT2(encoding=3, text=track_info['name']))
             audio.tags.add(TPE1(encoding=3, text=track_info['artists'][0]['name']))
             audio.tags.add(TALB(encoding=3, text=track_info['album']['name']))
-            audio.tags.add(TYER(encoding=3, text=year))
+            if year:
+                audio.tags.add(TYER(encoding=3, text=year))
             audio.tags.add(TRCK(encoding=3, text=track_no))
+        elif output_format == 'm4a':
+            audio = MP4(temp_file)
+            if audio.tags is None:
+                audio.add_tags()
+            audio['\xa9nam'] = [track_info['name']]
+            audio['\xa9ART'] = [track_info['artists'][0]['name']]
+            audio['\xa9alb'] = [track_info['album']['name']]
+            if year:
+                audio['\xa9day'] = [year]
+            audio['trkn'] = [(int(track_info.get('track_number', 0)), 0)]
+            audio['disk'] = [(int(track_info.get('disc_number', 1)), 0)]
         else:
             # Load and tag the FLAC file
             audio = FLAC(temp_file)
             audio['title'] = track_info['name']
             audio['artist'] = track_info['artists'][0]['name']
             audio['album'] = track_info['album']['name']
-            audio['date'] = year
+            if year:
+                audio['date'] = year
             audio['tracknumber'] = track_no
 
         # Add album art with content-type and size validation
@@ -1045,6 +1230,13 @@ def finalize(temp_file: Path, out_dir: Path, track_info: Dict, naming_format: st
                                             data=img_data
                                         )
                                     )
+                                elif output_format == 'm4a':
+                                    image_format = (
+                                        MP4Cover.FORMAT_PNG
+                                        if mime == 'image/png'
+                                        else MP4Cover.FORMAT_JPEG
+                                    )
+                                    audio['covr'] = [MP4Cover(img_data, imageformat=image_format)]
                                 else:
                                     picture = Picture()
                                     picture.data = img_data
@@ -1081,8 +1273,6 @@ def safely_stop_ffmpeg(proc) -> None:
     """Shutdown protocol for FFmpeg. Uses SIGTERM which FFmpeg handles gracefully."""
     if not proc or proc.poll() is not None:
         return
-
-    set_state(STATE_STOPPING)
 
     try:
         # SIGTERM on Unix / TerminateProcess on Windows — FFmpeg handles
@@ -1123,6 +1313,7 @@ def spotify_with_retry(sp, max_retries=3):
                 raise
         except Exception as e:
             if attempt < max_retries - 1:
+                logging.warning(f"Spotify playback query failed: {e}; retrying...")
                 time.sleep(1)
             else:
                 raise
@@ -1168,6 +1359,15 @@ def build_gradient_bar(rms: float, peak: float, width: int = 40, show_peak: bool
     return "".join(bar_chars)
 
 
+def get_format_description(output_format: str, bit_depth: str, sample_rate: int) -> str:
+    """Return an accurate user-facing description of the encoded output."""
+    if output_format == 'm4a':
+        return f"M4A AAC-LC 320kbps / {sample_rate}Hz"
+    if output_format == 'mp3':
+        return f"MP3 320kbps / {sample_rate}Hz"
+    return f"FLAC {bit_depth}-bit / {sample_rate}Hz"
+
+
 # --- 6. MAIN ENGINE ---
 
 def main():
@@ -1176,6 +1376,12 @@ def main():
     # Parse arguments
     parser = argparse.ArgumentParser(description=f'SpytoRec v{SCRIPT_VERSION} - Spotify Recording Tool')
     parser.add_argument('--ffmpeg', default='ffmpeg', help='Path to ffmpeg executable')
+    parser.add_argument(
+        '--format',
+        dest='output_format',
+        choices=['m4a', 'mp3', 'flac'],
+        help='Output format (default: value in config.ini, initially m4a)'
+    )
     args = parser.parse_args()
 
     # Load blocklist
@@ -1186,9 +1392,9 @@ def main():
     # Setup directories
     out_dir = resolve_path(cfg['Recording'].get('output_directory', 'Recordings'))
     naming_format = cfg['Naming'].get('naming_format', '{track_no}. {artist} - {title}')
-    output_format = cfg['Recording'].get('output_format', 'flac').lower()
-    if output_format not in ['flac', 'mp3']:
-        output_format = 'flac'
+    output_format = (args.output_format or cfg['Recording'].get('output_format', 'm4a')).lower()
+    if output_format not in ['m4a', 'mp3', 'flac']:
+        output_format = 'm4a'
 
     # Validate output directory
     try:
@@ -1244,29 +1450,58 @@ def main():
     else:
         hw_name, hw_idx, hw_sr, hw_ch = discover_hardware(args.ffmpeg)
 
-    # Spotify initialisation
-    client_id = cfg['SpotifyAPI'].get('SPOTIPY_CLIENT_ID')
-    client_secret = cfg['SpotifyAPI'].get('SPOTIPY_CLIENT_SECRET')
-
-    if not client_id or not client_secret:
-        console.print("[red]Spotify Credentials Missing from config.ini![/red]")
-        console.print("Please add your Spotify API credentials to config.ini under [SpotifyAPI].")
-        time.sleep(5)
+    try:
+        ffmpeg_device_arg = get_ffmpeg_device_arg(hw_name, args.ffmpeg)
+        logging.info(f"FFmpeg input resolved: {hw_name} -> {ffmpeg_device_arg}")
+        set_state(STATE_IDLE, "Hardware Ready")
+    except RuntimeError as e:
+        console.print(f"[bold red]Audio Device Error: {e}[/bold red]")
+        time.sleep(3)
         sys.exit(1)
 
-    try:
-        sp = Spotify(auth_manager=SpotifyOAuth(
-            client_id=client_id,
-            client_secret=client_secret,
-            redirect_uri=SPOTIPY_REDIRECT_URI,
-            scope=SPOTIPY_SCOPE,
-            open_browser=True
-        ))
-        # Test auth
-        sp.current_user()
-        console.print("[green]Spotify authentication successful![/green]")
-    except Exception as e:
-        console.print(f"[red]Failed to authenticate with Spotify: {e}[/red]")
+    aac_encoder = None
+    if output_format == 'm4a':
+        try:
+            aac_encoder = select_aac_encoder(args.ffmpeg)
+            logging.info(f"M4A encoder selected: {aac_encoder} (AAC-LC 320kbps)")
+        except RuntimeError as e:
+            console.print(f"[bold red]Encoder Error: {e}[/bold red]")
+            time.sleep(3)
+            sys.exit(1)
+
+    # Spotify initialisation
+    client_id = cfg['SpotifyAPI'].get('SPOTIPY_CLIENT_ID', '').strip()
+    client_secret = cfg['SpotifyAPI'].get('SPOTIPY_CLIENT_SECRET', '').strip()
+
+    if client_id and client_secret:
+        try:
+            sp = Spotify(auth_manager=SpotifyOAuth(
+                client_id=client_id,
+                client_secret=client_secret,
+                redirect_uri=SPOTIPY_REDIRECT_URI,
+                scope=SPOTIPY_SCOPE,
+                open_browser=True
+            ))
+            # Test auth
+            sp.current_user()
+            console.print("[green]Spotify API authentication successful![/green]")
+        except Exception as e:
+            console.print(f"[red]Failed to authenticate with Spotify: {e}[/red]")
+            time.sleep(5)
+            sys.exit(1)
+    elif sys.platform == 'darwin':
+        try:
+            sp = MacOSSpotifyClient()
+            sp.current_playback()
+            console.print("[green]Connected to the local Spotify app.[/green]")
+        except Exception as e:
+            console.print(f"[red]Failed to connect to the Spotify app: {e}[/red]")
+            console.print("Open Spotify and allow Terminal/Codex to control it if macOS asks.")
+            time.sleep(5)
+            sys.exit(1)
+    else:
+        console.print("[red]Spotify Credentials Missing from config.ini![/red]")
+        console.print("Please add your Spotify API credentials to config.ini under [SpotifyAPI].")
         time.sleep(5)
         sys.exit(1)
 
@@ -1397,12 +1632,11 @@ def main():
                             temp_file = out_dir / f".tmp_{int(time.time())}.{output_format}"
 
                             # Build cross-platform FFmpeg command
-                            device_arg = get_ffmpeg_device_arg(hw_name)
                             cmd = [
                                 args.ffmpeg, '-y',
                                 '-f', ffmpeg_input_fmt,
                                 '-thread_queue_size', '512',
-                                '-i', device_arg,
+                                '-i', ffmpeg_device_arg,
                                 '-ac', str(ch),
                                 '-ar', str(sr)
                             ]
@@ -1411,6 +1645,27 @@ def main():
                                 cmd.extend([
                                     '-c:a', 'libmp3lame',
                                     '-b:a', '320k',
+                                    str(temp_file)
+                                ])
+                            elif output_format == 'm4a':
+                                cmd.extend([
+                                    '-c:a', aac_encoder,
+                                    '-b:a', '320k'
+                                ])
+                                if aac_encoder == 'aac_at':
+                                    cmd.extend([
+                                        '-aac_at_mode', 'cvbr',
+                                        # FFmpeg maps 0 to Apple's high-quality
+                                        # setting (96); 2 maps to low (32).
+                                        '-aac_at_quality', '0'
+                                    ])
+                                else:
+                                    cmd.extend([
+                                        '-profile:a', 'aac_low',
+                                        '-aac_coder', 'twoloop'
+                                    ])
+                                cmd.extend([
+                                    '-movflags', '+faststart',
                                     str(temp_file)
                                 ])
                             else:
@@ -1491,11 +1746,14 @@ def main():
                             seconds = int((progress / 1000) % 60)
                             time_str = f"{minutes:02d}:{seconds:02d}"
 
-                            status_items = []
+                            status_items = [output_format.upper()]
                             if cfg['QualityDisplay'].getboolean('show_sample_rate'):
                                 status_items.append(f"{sr}Hz")
                             if cfg['QualityDisplay'].getboolean('show_bit_depth'):
-                                status_items.append(f"{bit_depth}-bit")
+                                if output_format == 'flac':
+                                    status_items.append(f"{bit_depth}-bit")
+                                else:
+                                    status_items.append("320kbps")
                             if cfg['QualityDisplay'].getboolean('show_channels'):
                                 status_items.append(f"{ch}ch")
 
@@ -1687,7 +1945,7 @@ def main():
         summary.add_row("Duration:", elapsed_str)
         summary.add_row("Tracks:", f"{session_tracks_ok} recorded, {len(failed_recordings)} failed")
         summary.add_row("Total Size:", f"{total_mb} MB")
-        summary.add_row("Format:", f"{output_format.upper()} {bit_depth}-bit / {sr}Hz")
+        summary.add_row("Format:", get_format_description(output_format, bit_depth, sr))
         summary.add_row("Output:", str(out_dir))
 
         console.print("\n")

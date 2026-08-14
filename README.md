@@ -17,9 +17,10 @@
 
 ## ✨ Features
 
-- 🎵 Real-Time Recording (FLAC or OGG)
-- 🎯 Track Splitting via Spotify API
+- 🎵 Real-Time Recording (M4A/AAC, MP3, or FLAC)
+- 🎯 Track splitting from Spotify playback state and metadata
 - 🎼 Metadata Embedding: title, artist, album, and cover art
+- ⚙️ M4A/AAC-LC and MP3 encoding at 320 kbit/s
 - ⚙️ Background Finalization for smooth capture
 - 📁 File Organization: Automatically sort by Artist/Album
 - 🛡️ Duplicate Detection & Auto-Skip via Blocklist
@@ -58,18 +59,23 @@
    ```bash
    brew install ffmpeg
    ```
-3. Install **BlackHole (2ch)** via [BlackHole GitHub](https://github.com/ExistentialAudio/BlackHole)
-4. Set Spotify output to BlackHole in System Preferences > Sound > Output
+3. Install a virtual audio device such as **Loopback** or **BlackHole (2ch)**
+4. Route Spotify to that virtual device
 5. Clone and install dependencies:
    ```bash
    git clone https://github.com/YOUR_USERNAME/SpytoRec.git
    cd SpytoRec
    pip install -r requirements.txt
    ```
-6. Run the script:
+6. Run the script and select the virtual input when prompted:
    ```bash
    python SpytoRec_v8.0.0.py
    ```
+
+On macOS, SpytoRec reads playback state and track metadata directly from the
+local Spotify app, so Spotify developer API credentials are optional. macOS may
+ask once for permission to let Terminal control Spotify. If API credentials are
+present in `config.ini`, the Spotify Web API is used instead.
 
 ---
 
@@ -97,27 +103,24 @@
 ## 🛠️ Usage & CLI
 
 ```bash
-python SpytoRec_v8.0.0.py [COMMAND] [OPTIONS]
+python SpytoRec_v8.0.0.py [--format {m4a,mp3,flac}] [--ffmpeg PATH]
 ```
 
-### ▶️ `record` (or default)
-Records and saves current Spotify track with metadata.
+By default, recordings use M4A with AAC-LC at 320 kbit/s. This is the
+recommended portable format for Spotify's "Very high" quality setting. On
+macOS, SpytoRec uses Apple's AudioToolbox AAC encoder when FFmpeg provides it;
+other platforms fall back to FFmpeg's native AAC encoder.
 
-### 🎙️ `list-devices`
-Lists FFmpeg-detected audio input devices.
-
-### 🔐 `test-auth`
-Tests Spotify API credentials and shows current playback info.
+Use `--format` to override the configured format for one session:
 
 ---
 
 ## 🧪 Example Commands
 
 ```bash
-python SpytoRec_v8.0.0.py                      # default run with config.ini
-python SpytoRec_v8.0.0.py record --format flac --organize
-python SpytoRec_v8.0.0.py list-devices
-python SpytoRec_v8.0.0.py test-auth
+python SpytoRec_v8.0.0.py               # M4A by default
+python SpytoRec_v8.0.0.py --format mp3  # MP3 at 320 kbit/s
+python SpytoRec_v8.0.0.py --format flac # Lossless archive output
 ```
 
 ---
@@ -125,22 +128,22 @@ python SpytoRec_v8.0.0.py test-auth
 ## 📁 Output Features
 
 - Tracks saved in chosen format and directory
-- FLAC includes embedded album art
+- M4A, MP3, and FLAC include embedded metadata and album art
 - Duplicate checking by track ID and filename
 - Metadata includes artist, album, and title
-- Rewrites headers using FFmpeg post-recording
+- M4A files are finalized for fast, portable playback
 
 ---
 
 ## 💡 Troubleshooting
 
-| Issue                        | Solution                                                            |
-|-----------------------------|---------------------------------------------------------------------|
-| No sound recorded           | Verify Spotify is routed to virtual device                         |
-| "Device not found"          | Run `list-devices` and use the full audio device name              |
-| Beginning cut off           | Lower `--interval` (e.g. 0.3 or 0.2)                               |
-| Corrupted duration          | Ensure `ffmpeg` finalizer runs successfully                       |
-| Ads in recording            | Use Spotify Premium  (eventhough Ads won't recorded in Free Subscriptions)                                              |
+| Issue | Solution |
+|---|---|
+| No sound recorded | Verify Spotify is routed to the selected virtual input |
+| Device not found | Press Space during startup to rescan and select the device again |
+| Beginning cut off | Start SpytoRec while Spotify is paused at the beginning, then press Play |
+| M4A is not supported by the player | Run with `--format mp3` |
+| Corrupted duration | Check `spyto_ffmpeg.log` and confirm FFmpeg stopped cleanly |
 
 ---
 
