@@ -44,6 +44,7 @@ spyto.lock
 .tmp_*.mp3
 
 # IDE / Editor specific
+.DS_Store
 .vscode/
 .idea/
 *.sublime-project

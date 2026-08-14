@@ -154,6 +154,9 @@ RETRY_DELAY = 1.0
 HEARTBEAT_TIMEOUT = 5.0
 FILE_STALL_TIMEOUT = 30.0
 MAX_COVER_ART_BYTES = 2 * 1024 * 1024  # 2 MB safety cap for album art
+M4A_SAMPLE_RATE = 44100
+M4A_BITRATE = '256k'
+M4A_HEADROOM_DB = -1.0
 
 console = Console()
 
@@ -170,7 +173,7 @@ STATE_SKIPPED = 'Skipped'
 
 VALID_STATE_TRANSITIONS = {
     STATE_INIT: {STATE_IDLE, STATE_ERROR},
-    STATE_IDLE: {STATE_MONITORING, STATE_ERROR},
+    STATE_IDLE: {STATE_MONITORING, STATE_SKIPPED, STATE_ERROR},
     STATE_MONITORING: {STATE_RECORDING, STATE_SKIPPED, STATE_IDLE, STATE_ERROR},
     STATE_RECORDING: {STATE_SWITCHING, STATE_STOPPING, STATE_ERROR, STATE_RECOVERING},
     STATE_SWITCHING: {STATE_RECORDING, STATE_SKIPPED, STATE_IDLE, STATE_ERROR},
@@ -206,6 +209,10 @@ stop_event = threading.Event()
 watchdog_proc_ref = None
 watchdog_file_ref = None
 active_monitor_stream = None
+audio_writer_queue = None
+audio_writer_thread = None
+audio_writer_error = None
+audio_queue_drops = 0
 current_track_id_ref = None
 ffmpeg_process = None
 ffmpeg_lock = threading.Lock()
@@ -339,27 +346,31 @@ JSON.stringify({
 });
 '''
 
-    def current_user(self) -> Dict[str, str]:
-        return {'display_name': 'Spotify for macOS'}
-
-    def current_playback(self) -> Optional[Dict[str, Any]]:
+    @staticmethod
+    def _run_jxa(script: str) -> str:
+        """Run a small Spotify JXA command and return its stdout."""
         try:
             result = subprocess.run(
-                ['osascript', '-l', 'JavaScript', '-e', self._PLAYBACK_SCRIPT],
+                ['osascript', '-l', 'JavaScript', '-e', script],
                 capture_output=True,
                 text=True,
                 errors='replace',
                 timeout=5
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
-            raise RuntimeError(f"Could not query the Spotify app: {exc}") from exc
+            raise RuntimeError(f"Could not control the Spotify app: {exc}") from exc
 
         if result.returncode != 0:
             detail = result.stderr.strip() or 'unknown AppleScript error'
-            raise RuntimeError(f"Could not query the Spotify app: {detail}")
+            raise RuntimeError(f"Could not control the Spotify app: {detail}")
+        return result.stdout.strip()
 
+    def current_user(self) -> Dict[str, str]:
+        return {'display_name': 'Spotify for macOS'}
+
+    def current_playback(self) -> Optional[Dict[str, Any]]:
         try:
-            data = json.loads(result.stdout)
+            data = json.loads(self._run_jxa(self._PLAYBACK_SCRIPT))
         except (TypeError, json.JSONDecodeError) as exc:
             raise RuntimeError("Spotify returned invalid playback information") from exc
 
@@ -388,6 +399,18 @@ JSON.stringify({
             'progress_ms': int(float(data.get('position') or 0) * 1000),
             'item': track
         }
+
+    def pause(self) -> None:
+        self._run_jxa('Application("Spotify").pause()')
+
+    def play(self) -> None:
+        self._run_jxa('Application("Spotify").play()')
+
+    def seek(self, seconds: float) -> None:
+        position = max(0.0, float(seconds))
+        self._run_jxa(
+            f'var spotify=Application("Spotify"); spotify.playerPosition={position:.3f};'
+        )
 
 
 
@@ -775,14 +798,34 @@ atexit.register(cleanup_resources)
 # --- 3. HARDWARE & MONITORING ---
 
 def stop_monitor_stream() -> None:
-    """Stops the active audio monitor stream safely."""
-    global active_monitor_stream
+    """Stop the shared PortAudio capture stream and finish its FFmpeg pipe."""
+    global active_monitor_stream, audio_writer_queue, audio_writer_thread
 
     try:
         if active_monitor_stream:
             active_monitor_stream.stop()
             active_monitor_stream.close()
             active_monitor_stream = None
+
+        if audio_writer_queue is not None:
+            try:
+                audio_writer_queue.put_nowait(None)
+            except queue.Full:
+                # If FFmpeg has already failed, its writer may no longer be
+                # draining the queue. Discard queued PCM so shutdown cannot
+                # deadlock while reporting the original capture error.
+                while True:
+                    try:
+                        audio_writer_queue.get_nowait()
+                    except queue.Empty:
+                        break
+                audio_writer_queue.put_nowait(None)
+        if audio_writer_thread is not None:
+            audio_writer_thread.join(timeout=10)
+            if audio_writer_thread.is_alive():
+                logging.error("Audio pipe writer did not stop in time")
+            audio_writer_thread = None
+        audio_writer_queue = None
     except Exception as e:
         logging.error(f"Monitor stop failed: {e}")
 
@@ -830,9 +873,43 @@ def live_monitor_callback(indata, frames, time_info, status) -> None:
         logging.debug(f"Monitor callback error: {e}")
 
 
-def start_monitor(idx: int, sr: int, ch: int) -> bool:
-    """Binds to audio device for metering."""
-    global active_monitor_stream
+def recording_audio_callback(indata, frames, time_info, status) -> None:
+    """Meter and enqueue one PCM block from the single capture stream."""
+    global audio_queue_drops
+
+    live_monitor_callback(indata, frames, time_info, status)
+    try:
+        if audio_writer_queue is not None:
+            audio_writer_queue.put_nowait(indata.tobytes())
+    except queue.Full:
+        audio_queue_drops += 1
+
+
+def audio_pipe_writer(proc: subprocess.Popen) -> None:
+    """Drain queued PCM blocks into FFmpeg without blocking CoreAudio."""
+    global audio_writer_error
+
+    try:
+        while True:
+            block = audio_writer_queue.get()
+            if block is None:
+                break
+            proc.stdin.write(block)
+    except (BrokenPipeError, OSError) as e:
+        audio_writer_error = str(e)
+        logging.error(f"Audio pipe writer failed: {e}")
+    finally:
+        try:
+            if proc.stdin and not proc.stdin.closed:
+                proc.stdin.close()
+        except Exception:
+            pass
+
+
+def start_recording_stream(idx: int, sr: int, ch: int, proc: subprocess.Popen) -> bool:
+    """Capture once with PortAudio and feed both meters and FFmpeg."""
+    global active_monitor_stream, audio_writer_queue, audio_writer_thread
+    global audio_writer_error, audio_queue_drops
 
     if ch < 2 and cfg['SafetyChecks'].getboolean('validate_stereo'):
         logging.error("Stereo validation failed: need at least 2 channels")
@@ -840,20 +917,31 @@ def start_monitor(idx: int, sr: int, ch: int) -> bool:
 
     try:
         stop_monitor_stream()
+        audio_writer_error = None
+        audio_queue_drops = 0
+        audio_writer_queue = queue.Queue(maxsize=512)
+        audio_writer_thread = threading.Thread(
+            target=audio_pipe_writer,
+            args=(proc,),
+            daemon=True
+        )
+        audio_writer_thread.start()
 
         active_monitor_stream = sd.InputStream(
             device=idx,
             channels=min(2, ch),
             samplerate=sr,
-            callback=live_monitor_callback,
+            dtype='float32',
+            callback=recording_audio_callback,
             blocksize=1024,
-            latency='low'
+            latency='high'
         )
         active_monitor_stream.start()
-        logging.info(f"Monitor started on device {idx} at {sr}Hz")
+        logging.info(f"PCM capture pipe started on device {idx} at {sr}Hz")
         return True
     except Exception as e:
-        logging.error(f"Monitor bind failed: {e}")
+        logging.error(f"PCM capture pipe failed: {e}")
+        stop_monitor_stream()
         return False
 
 
@@ -1045,8 +1133,16 @@ def watchdog_worker() -> None:
 
             current_state_val = get_state()
 
-            # Check heartbeat
             if current_state_val == STATE_RECORDING:
+                if audio_queue_drops:
+                    logging.error(f"Audio capture queue dropped {audio_queue_drops} block(s)")
+                    set_state(STATE_ERROR, "Audio capture dropped samples")
+                if audio_writer_error:
+                    set_state(STATE_ERROR, "Audio pipe failed")
+
+            # The macOS PCM capture stream also drives the meters, so its
+            # callback heartbeat independently verifies that CoreAudio is live.
+            if current_state_val == STATE_RECORDING and active_monitor_stream is not None:
                 if time.time() - last_heartbeat > HEARTBEAT_TIMEOUT:
                     no_heartbeat_count += 1
                     if no_heartbeat_count >= 3:
@@ -1129,7 +1225,14 @@ def get_final_path(out_dir: Path, track_info: Dict, naming_format: str, output_f
     return target_dir, final_path
 
 
-def finalize(temp_file: Path, out_dir: Path, track_info: Dict, naming_format: str, output_format: str = 'flac') -> Dict:
+def finalize(
+    temp_file: Path,
+    out_dir: Path,
+    track_info: Dict,
+    naming_format: str,
+    output_format: str = 'flac',
+    ffmpeg_path: str = 'ffmpeg'
+) -> Dict:
     """Tags and moves the recorded file with integrity checking.
     Returns a dict with 'ok': bool, 'size_mb': float, 'path': str on success,
     or {'ok': False} on failure.
@@ -1147,6 +1250,41 @@ def finalize(temp_file: Path, out_dir: Path, track_info: Dict, naming_format: st
 
         # Wait a moment for file to be fully written
         time.sleep(1.5)
+
+        # A polling loop can notice a repeat or track change a fraction of a
+        # second late. Cap M4A audio at Spotify's authoritative duration so the
+        # next intro (or the start of a repeated track) is never appended.
+        expected_duration = float(track_info.get('duration_ms') or 0) / 1000.0
+        if output_format == 'm4a' and expected_duration > 0:
+            measured_duration = float(MP4(temp_file).info.length)
+            if measured_duration > expected_duration + 0.10:
+                trimmed_file = temp_file.with_name(
+                    f"{temp_file.stem}.duration-capped{temp_file.suffix}"
+                )
+                try:
+                    trim_result = subprocess.run(
+                        [
+                            ffmpeg_path, '-y', '-hide_banner', '-loglevel', 'error',
+                            '-i', str(temp_file), '-map', '0:a:0',
+                            '-t', f"{expected_duration:.3f}", '-c:a', 'copy',
+                            '-movflags', '+faststart', str(trimmed_file)
+                        ],
+                        capture_output=True,
+                        text=True,
+                        errors='replace',
+                        timeout=30
+                    )
+                    if trim_result.returncode != 0 or not trimmed_file.exists():
+                        detail = trim_result.stderr.strip() or 'unknown FFmpeg error'
+                        raise RuntimeError(f"Could not cap recording duration: {detail}")
+                    trimmed_file.replace(temp_file)
+                    logging.info(
+                        f"Trimmed late track boundary from {measured_duration:.3f}s "
+                        f"to {expected_duration:.3f}s"
+                    )
+                finally:
+                    if trimmed_file.exists():
+                        trimmed_file.unlink()
 
         target_dir, final_path = get_final_path(out_dir, track_info, naming_format, output_format)
         target_dir.mkdir(parents=True, exist_ok=True)
@@ -1275,6 +1413,16 @@ def safely_stop_ffmpeg(proc) -> None:
         return
 
     try:
+        # Pipe-based capture closes stdin after draining all queued PCM. Give
+        # FFmpeg a chance to flush and finalise naturally before signalling it.
+        if proc.stdin is not None and proc.stdin.closed:
+            try:
+                proc.wait(timeout=10)
+                logging.info("FFmpeg finished after PCM pipe EOF")
+                return
+            except subprocess.TimeoutExpired:
+                pass
+
         # SIGTERM on Unix / TerminateProcess on Windows — FFmpeg handles
         # SIGTERM gracefully by flushing buffers and finalising the output file.
         proc.terminate()
@@ -1362,7 +1510,7 @@ def build_gradient_bar(rms: float, peak: float, width: int = 40, show_peak: bool
 def get_format_description(output_format: str, bit_depth: str, sample_rate: int) -> str:
     """Return an accurate user-facing description of the encoded output."""
     if output_format == 'm4a':
-        return f"M4A AAC-LC 320kbps / {sample_rate}Hz"
+        return f"M4A AAC-LC 256kbps / {M4A_SAMPLE_RATE}Hz"
     if output_format == 'mp3':
         return f"MP3 320kbps / {sample_rate}Hz"
     return f"FLAC {bit_depth}-bit / {sample_rate}Hz"
@@ -1451,8 +1599,15 @@ def main():
         hw_name, hw_idx, hw_sr, hw_ch = discover_hardware(args.ffmpeg)
 
     try:
-        ffmpeg_device_arg = get_ffmpeg_device_arg(hw_name, args.ffmpeg)
-        logging.info(f"FFmpeg input resolved: {hw_name} -> {ffmpeg_device_arg}")
+        if sys.platform == 'darwin':
+            ffmpeg_device_arg = 'pipe:0'
+            logging.info(
+                f"Audio input resolved: {hw_name} (PortAudio device {hw_idx}) "
+                "-> FFmpeg PCM pipe"
+            )
+        else:
+            ffmpeg_device_arg = get_ffmpeg_device_arg(hw_name, args.ffmpeg)
+            logging.info(f"FFmpeg input resolved: {hw_name} -> {ffmpeg_device_arg}")
         set_state(STATE_IDLE, "Hardware Ready")
     except RuntimeError as e:
         console.print(f"[bold red]Audio Device Error: {e}[/bold red]")
@@ -1463,7 +1618,10 @@ def main():
     if output_format == 'm4a':
         try:
             aac_encoder = select_aac_encoder(args.ffmpeg)
-            logging.info(f"M4A encoder selected: {aac_encoder} (AAC-LC 320kbps)")
+            logging.info(
+                f"M4A encoder selected: {aac_encoder} "
+                f"(AAC-LC 256kbps/{M4A_SAMPLE_RATE}Hz)"
+            )
         except RuntimeError as e:
             console.print(f"[bold red]Encoder Error: {e}[/bold red]")
             time.sleep(3)
@@ -1524,6 +1682,7 @@ def main():
     # Main loop variables
     current_track = None
     current_id = None
+    last_progress_ms = 0
     temp_file = None
     last_error_time = 0
     error_recovery_delay = 2
@@ -1560,9 +1719,25 @@ def main():
                     if playback and playback.get('is_playing'):
                         track = playback['item']
                         track_id = track['id']
+                        progress_ms = int(playback.get('progress_ms', 0))
+                        track_restarted = (
+                            current_id is not None
+                            and track_id == current_id
+                            and progress_ms + 2000 < last_progress_ms
+                        )
+                        last_progress_ms = progress_ms
 
-                        # Handle track change
-                        if track_id != current_id:
+                        # Handle both a new ID and the same track wrapping to
+                        # zero when Spotify repeat-one is enabled.
+                        if track_id != current_id or track_restarted:
+                            restart_local_playback = isinstance(sp, MacOSSpotifyClient)
+                            if restart_local_playback:
+                                # Freeze the new track immediately. Finalising the
+                                # previous file can take seconds; rewinding here
+                                # prevents that work from cutting off the intro.
+                                sp.pause()
+                                sp.seek(0)
+
                             # Stop current recording if any
                             if ffmpeg_process:
                                 set_state(STATE_SWITCHING)
@@ -1573,7 +1748,10 @@ def main():
                                     ffmpeg_process = None
 
                                 if temp_file and current_track:
-                                    result = finalize(temp_file, out_dir, current_track, naming_format, output_format)
+                                    result = finalize(
+                                        temp_file, out_dir, current_track, naming_format,
+                                        output_format, args.ffmpeg
+                                    )
                                     if result['ok']:
                                         track_history.append({'name': current_track['name'], 'artist': current_track['artists'][0]['name'], 'size': result['size_mb'], 'status': 'ok'})
                                         session_tracks_ok += 1
@@ -1597,6 +1775,8 @@ def main():
                                 current_id = track_id
                                 current_track_id_ref = track_id
                                 temp_file = None
+                                if restart_local_playback:
+                                    sp.play()
                                 continue
 
                             # 2. Check duplicate
@@ -1610,6 +1790,8 @@ def main():
                                 current_id = track_id
                                 current_track_id_ref = track_id
                                 temp_file = None
+                                if restart_local_playback:
+                                    sp.play()
                                 continue
 
                             # Start new recording
@@ -1622,24 +1804,34 @@ def main():
                             fmt_map = {'16': 's16', '24': 's32', '32': 's32'}
                             sample_fmt = fmt_map.get(bit_depth, 's16')
 
-                            # Start audio monitor
-                            if not start_monitor(hw_idx, sr, ch):
-                                set_state(STATE_ERROR, "Audio Monitor Failed")
-                                time.sleep(3)
-                                continue
+                            # On macOS, PortAudio is the single owner of the
+                            # Loopback device and streams raw PCM into FFmpeg.
+                            # AVFoundation dropped roughly 10-20% of the audio
+                            # from this virtual input, while opening both APIs at
+                            # once made the loss worse.
+                            stop_monitor_stream()
 
                             # Create temp file
                             temp_file = out_dir / f".tmp_{int(time.time())}.{output_format}"
 
                             # Build cross-platform FFmpeg command
-                            cmd = [
-                                args.ffmpeg, '-y',
-                                '-f', ffmpeg_input_fmt,
-                                '-thread_queue_size', '512',
-                                '-i', ffmpeg_device_arg,
-                                '-ac', str(ch),
-                                '-ar', str(sr)
-                            ]
+                            if sys.platform == 'darwin':
+                                cmd = [
+                                    args.ffmpeg, '-y',
+                                    '-f', 'f32le',
+                                    '-ar', str(sr),
+                                    '-ac', str(ch),
+                                    '-i', 'pipe:0',
+                                    '-ac', str(ch)
+                                ]
+                            else:
+                                cmd = [
+                                    args.ffmpeg, '-y',
+                                    '-f', ffmpeg_input_fmt,
+                                    '-thread_queue_size', '512',
+                                    '-i', ffmpeg_device_arg,
+                                    '-ac', str(ch)
+                                ]
                             
                             if output_format == 'mp3':
                                 cmd.extend([
@@ -1649,12 +1841,18 @@ def main():
                                 ])
                             elif output_format == 'm4a':
                                 cmd.extend([
+                                    '-af', (
+                                        'silenceremove=start_periods=1:start_duration=0.02:'
+                                        'start_threshold=-90dB,'
+                                        f'volume={M4A_HEADROOM_DB}dB,'
+                                        f'aresample={M4A_SAMPLE_RATE}'
+                                    ),
                                     '-c:a', aac_encoder,
-                                    '-b:a', '320k'
+                                    '-b:a', M4A_BITRATE
                                 ])
                                 if aac_encoder == 'aac_at':
                                     cmd.extend([
-                                        '-aac_at_mode', 'cvbr',
+                                        '-aac_at_mode', 'cbr',
                                         # FFmpeg maps 0 to Apple's high-quality
                                         # setting (96); 2 maps to low (32).
                                         '-aac_at_quality', '0'
@@ -1681,10 +1879,40 @@ def main():
                                 with ffmpeg_lock:
                                     ffmpeg_process = subprocess.Popen(
                                         cmd,
-                                        stdin=subprocess.DEVNULL,
+                                        stdin=(
+                                            subprocess.PIPE
+                                            if sys.platform == 'darwin'
+                                            else subprocess.DEVNULL
+                                        ),
                                         stdout=subprocess.DEVNULL,
                                         stderr=ff_log_ptr
                                     )
+
+                                if sys.platform == 'darwin':
+                                    if not start_recording_stream(
+                                        hw_idx, sr, ch, ffmpeg_process
+                                    ):
+                                        raise RuntimeError(
+                                            "Could not start the PortAudio PCM capture pipe"
+                                        )
+
+                                if restart_local_playback:
+                                    # The capture pipe must be live before the
+                                    # first sample is played. The output file is
+                                    # created only after FFmpeg has opened it.
+                                    ready_deadline = time.monotonic() + 8.0
+                                    while not temp_file.exists():
+                                        if ffmpeg_process.poll() is not None:
+                                            raise RuntimeError(
+                                                f"FFmpeg exited before capture started "
+                                                f"(code {ffmpeg_process.returncode})"
+                                            )
+                                        if time.monotonic() >= ready_deadline:
+                                            raise RuntimeError(
+                                                "Timed out waiting for FFmpeg capture readiness"
+                                            )
+                                        time.sleep(0.05)
+                                    sp.play()
 
                                 watchdog_proc_ref = ffmpeg_process
                                 watchdog_file_ref = temp_file
@@ -1697,12 +1925,21 @@ def main():
 
                             except Exception as e:
                                 logging.error(f"Failed to start FFmpeg: {e}")
+                                stop_monitor_stream()
+                                with ffmpeg_lock:
+                                    safely_stop_ffmpeg(ffmpeg_process)
+                                    ffmpeg_process = None
                                 if temp_file and temp_file.exists():
                                     try:
                                         temp_file.unlink()
                                     except Exception:
                                         pass
                                 temp_file = None
+                                if restart_local_playback:
+                                    try:
+                                        sp.play()
+                                    except Exception:
+                                        pass
                                 set_state(STATE_ERROR, f"FFmpeg error: {e}")
                                 continue
 
@@ -1748,12 +1985,15 @@ def main():
 
                             status_items = [output_format.upper()]
                             if cfg['QualityDisplay'].getboolean('show_sample_rate'):
-                                status_items.append(f"{sr}Hz")
+                                display_sr = M4A_SAMPLE_RATE if output_format == 'm4a' else sr
+                                status_items.append(f"{display_sr}Hz")
                             if cfg['QualityDisplay'].getboolean('show_bit_depth'):
                                 if output_format == 'flac':
                                     status_items.append(f"{bit_depth}-bit")
                                 else:
-                                    status_items.append("320kbps")
+                                    status_items.append(
+                                        "256kbps" if output_format == 'm4a' else "320kbps"
+                                    )
                             if cfg['QualityDisplay'].getboolean('show_channels'):
                                 status_items.append(f"{ch}ch")
 
@@ -1761,7 +2001,10 @@ def main():
                             status_line = f"{safe_tag}{tech_info} | {time_str} | {file_size}MB"
                             dashboard.add_row(Text.from_markup(f"\u2699\ufe0f {status_line}"))
 
-                        if cfg['QualityDisplay'].getboolean('show_lr_meters'):
+                        if (
+                            cfg['QualityDisplay'].getboolean('show_lr_meters')
+                            and active_monitor_stream is not None
+                        ):
                             show_peak = cfg['QualityDisplay'].getboolean('show_peak_hold')
                             dashboard.add_row(Text.from_markup(f"L {build_gradient_bar(smoothed_rms_l, peak_l, show_peak=show_peak)}"))
                             dashboard.add_row(Text.from_markup(f"R {build_gradient_bar(smoothed_rms_r, peak_r, show_peak=show_peak)}"))
@@ -1769,8 +2012,14 @@ def main():
                             if mono_warning_frames > 30:
                                 dashboard.add_row(Text("[yellow]\u26a0\ufe0f Warning: Possible mono input detected[/yellow]"))
 
-                        health = get_health_indicator(peak_l)
-                        dashboard.add_row(Text.from_markup(f"Signal Health: {health}"))
+                        if active_monitor_stream is not None:
+                            health = get_health_indicator(peak_l)
+                            dashboard.add_row(Text.from_markup(f"Signal Health: {health}"))
+                        else:
+                            dashboard.add_row(Text(
+                                "Signal: FFmpeg capture active (meters unavailable)",
+                                style="green"
+                            ))
 
                         if cfg['Debug'].getboolean('show_debug_overlay'):
                             dashboard.add_section()
@@ -1825,7 +2074,10 @@ def main():
                                 ffmpeg_process = None
 
                             if temp_file and current_track:
-                                result = finalize(temp_file, out_dir, current_track, naming_format, output_format)
+                                result = finalize(
+                                    temp_file, out_dir, current_track, naming_format,
+                                    output_format, args.ffmpeg
+                                )
                                 if result['ok']:
                                     track_history.append({'name': current_track['name'], 'artist': current_track['artists'][0]['name'], 'size': result['size_mb'], 'status': 'ok'})
                                     session_tracks_ok += 1

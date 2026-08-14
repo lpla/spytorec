@@ -20,7 +20,7 @@
 - 🎵 Real-Time Recording (M4A/AAC, MP3, or FLAC)
 - 🎯 Track splitting from Spotify playback state and metadata
 - 🎼 Metadata Embedding: title, artist, album, and cover art
-- ⚙️ M4A/AAC-LC and MP3 encoding at 320 kbit/s
+- ⚙️ Portable M4A/AAC-LC at 256 kbit/s and MP3 at 320 kbit/s
 - ⚙️ Background Finalization for smooth capture
 - 📁 File Organization: Automatically sort by Artist/Album
 - 🛡️ Duplicate Detection & Auto-Skip via Blocklist
@@ -106,10 +106,22 @@ present in `config.ini`, the Spotify Web API is used instead.
 python SpytoRec_v8.0.0.py [--format {m4a,mp3,flac}] [--ffmpeg PATH]
 ```
 
-By default, recordings use M4A with AAC-LC at 320 kbit/s. This is the
-recommended portable format for Spotify's "Very high" quality setting. On
-macOS, SpytoRec uses Apple's AudioToolbox AAC encoder when FFmpeg provides it;
-other platforms fall back to FFmpeg's native AAC encoder.
+By default, recordings use M4A with AAC-LC at 256 kbit/s and 44.1 kHz. This is
+the recommended portable profile: it matches Spotify's own AAC web-player
+ceiling, avoids fragile 48 kHz/320 kbit/s combinations on simple players, and
+keeps 1 dB of encoding headroom. On macOS, SpytoRec uses Apple's AudioToolbox
+AAC encoder when FFmpeg provides it; other platforms fall back to FFmpeg's
+native AAC encoder.
+
+On macOS, SpytoRec pauses and rewinds each newly detected track until FFmpeg is
+ready, so track intros are not lost. Repeats of the same Spotify track are also
+recognized as a boundary, and late polling is capped to Spotify's track
+duration so the next intro is not appended to the previous file.
+
+During recording, one PortAudio stream owns the virtual input and sends the same
+PCM blocks to both the dashboard meters and FFmpeg. This avoids FFmpeg's
+AVFoundation packet loss with Loopback as well as the worse failure caused by
+opening the device through two capture APIs at once.
 
 Use `--format` to override the configured format for one session:
 
@@ -141,7 +153,7 @@ python SpytoRec_v8.0.0.py --format flac # Lossless archive output
 |---|---|
 | No sound recorded | Verify Spotify is routed to the selected virtual input |
 | Device not found | Press Space during startup to rescan and select the device again |
-| Beginning cut off | Start SpytoRec while Spotify is paused at the beginning, then press Play |
+| Beginning cut off | On macOS, leave Spotify under SpytoRec control; each new track is rewound before capture |
 | M4A is not supported by the player | Run with `--format mp3` |
 | Corrupted duration | Check `spyto_ffmpeg.log` and confirm FFmpeg stopped cleanly |
 
