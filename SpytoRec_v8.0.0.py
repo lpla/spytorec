@@ -155,8 +155,9 @@ HEARTBEAT_TIMEOUT = 5.0
 FILE_STALL_TIMEOUT = 30.0
 MAX_COVER_ART_BYTES = 2 * 1024 * 1024  # 2 MB safety cap for album art
 M4A_SAMPLE_RATE = 44100
-M4A_BITRATE = '256k'
+M4A_BITRATE = '320k'
 M4A_HEADROOM_DB = -1.0
+PREFERRED_INPUT_NAME = 'Spotify output for recordings'
 
 console = Console()
 
@@ -476,7 +477,7 @@ def file_lock(lock_path: Path, timeout: float = 5.0):
 
 DEFAULT_CONFIG = {
     'Recording': {
-        'device_id': '', 'ffmpeg_name': '', 'sample_rate': '48000', 'bit_depth': '24',
+        'device_id': '', 'ffmpeg_name': PREFERRED_INPUT_NAME, 'sample_rate': '48000', 'bit_depth': '24',
         'channels': '2', 'output_format': 'm4a', 'output_directory': 'Recordings',
         'auto_start': 'false', 'overwrite_existing': 'false', 'force_safe_mode': 'false',
         'max_retries': '3', 'retry_delay': '1'
@@ -945,20 +946,60 @@ def start_recording_stream(idx: int, sr: int, ch: int, proc: subprocess.Popen) -
         return False
 
 
-def get_keypress_unix():
-    """Get a single keypress on Unix systems without blocking."""
-    fd = sys.stdin.fileno()
-    old_settings = termios.tcgetattr(fd)
+def normalize_audio_device_name(name: str) -> str:
+    """Normalize an audio device name for stable, case-insensitive matching."""
+    return re.sub(r'\s+', ' ', str(name).strip()).casefold()
+
+
+def singularize_recordings(name: str) -> str:
+    """Accept the common recording/recordings spelling variation."""
+    normalized = normalize_audio_device_name(name)
+    if normalized.endswith(' recordings'):
+        return normalized[:-1]
+    return normalized
+
+
+def find_input_device_by_name(devices, requested_name: str) -> Optional[Tuple[int, Dict[str, Any]]]:
+    """Find an input by name without relying on PortAudio's unstable index."""
+    if not requested_name:
+        return None
+
+    requested = normalize_audio_device_name(requested_name)
+    inputs = [
+        (idx, dict(device))
+        for idx, device in enumerate(devices)
+        if device['max_input_channels'] > 0
+    ]
+
+    for idx, device in inputs:
+        if normalize_audio_device_name(device['name']) == requested:
+            return idx, device
+
+    requested_singular = singularize_recordings(requested_name)
+    for idx, device in inputs:
+        if singularize_recordings(device['name']) == requested_singular:
+            return idx, device
+
+    return None
+
+
+def save_hardware_config(name: str, idx: int, sample_rate: int, channels: int) -> None:
+    """Persist a resolved audio input using its current name and index."""
+    cfg.set('Recording', 'ffmpeg_name', name)
+    cfg.set('Recording', 'device_id', str(idx))
+    cfg.set('Recording', 'sample_rate', str(sample_rate))
+    cfg.set('Recording', 'channels', str(channels))
+
     try:
-        tty.setraw(sys.stdin.fileno())
-        ch = sys.stdin.read(1)
-    finally:
-        termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
-    return ch
+        with file_lock(LOCK_FILE_PATH):
+            with open(CONFIG_FILE_PATH, 'w', encoding='utf-8') as f:
+                cfg.write(f)
+    except Exception as e:
+        console.print(f"[yellow]Could not save config: {e}[/yellow]")
 
 
 def discover_hardware(ffmpeg_path: str) -> Tuple[str, int, int, int]:
-    """Interactive hardware wizard with better error handling."""
+    """List every usable input and select one with normal terminal input."""
     set_state(STATE_IDLE, "Hardware Discovery")
     console.clear()
 
@@ -968,8 +1009,7 @@ def discover_hardware(ffmpeg_path: str) -> Tuple[str, int, int, int]:
         console.print(f"[red]Failed to query audio devices: {e}[/red]")
         sys.exit(1)
 
-    streams = []
-    active_idx = []
+    input_devices = []
     dshow_names = []
 
     # Poll FFmpeg for Friendly DShow Names (Windows only)
@@ -986,110 +1026,63 @@ def discover_hardware(ffmpeg_path: str) -> Tuple[str, int, int, int]:
         except Exception as e:
             console.print(f"[yellow]Warning: Could not list FFmpeg devices: {e}[/yellow]")
 
-    # Find active devices
+    # Do not open every input concurrently. Virtual devices and exclusive-mode
+    # drivers can reject that probe even though they work when selected alone.
     for i, d in enumerate(devices):
         if d['max_input_channels'] > 0:
             try:
                 hostapi = sd.query_hostapis(d['hostapi'])
                 if 'WDM-KS' not in hostapi['name']:
-                    s = sd.InputStream(
-                        device=i,
-                        channels=min(d['max_input_channels'], 2),
-                        samplerate=d['default_samplerate'],
-                        callback=audio_callback_factory(i)
-                    )
-                    s.start()
-                    streams.append(s)
-                    active_idx.append(i)
-                    with meter_lock:
-                        meter_data[i] = 0.0
+                    input_devices.append((i, dict(d)))
             except Exception:
-                pass
+                input_devices.append((i, dict(d)))
 
-    if not active_idx:
+    if not input_devices:
         console.print("[red]No suitable input devices found![/red]")
         sys.exit(1)
 
+    table = Table(title="[bold cyan]Hardware Selection[/bold cyan]")
+    table.add_column("ID", justify="center")
+    table.add_column("Device Name")
+    table.add_column("Details", style="magenta")
+    table.add_column("Default", justify="center")
+
+    rows = {}
+    preferred = find_input_device_by_name(devices, PREFERRED_INPUT_NAME)
+    preferred_idx = preferred[0] if preferred else None
+    default_row = None
+
+    for row, (idx, device) in enumerate(input_devices, start=1):
+        is_preferred = idx == preferred_idx
+        if is_preferred:
+            default_row = row
+        rows[row] = {**device, 'idx': idx}
+        table.add_row(
+            str(row),
+            Text(str(device['name'])),
+            f"{int(device['default_samplerate'])}Hz | {device['max_input_channels']}ch",
+            "recommended" if is_preferred else ""
+        )
+
+    console.print(Panel(table))
+    prompt = "Select input number"
+    if default_row is not None:
+        prompt += f" [{default_row}]"
+
     selected = None
-    buf = ""
-
-    def build_hw_table():
-        t = Table(title="[bold cyan]Hardware Selection[/bold cyan]")
-        t.add_column("ID", justify="center")
-        t.add_column("Device Name")
-        t.add_column("Details", style="magenta")
-        t.add_column("Level")
-
-        rows = {}
-        count = 1
-
-        with meter_lock:
-            # Include all active devices, not just those currently making sound
-            for i in active_idx:
-                sr = int(devices[i]['default_samplerate'])
-                ch = devices[i]['max_input_channels']
-                level = min(40, int(meter_data.get(i, 0) * 40))
-                
-                # Dim the row if no audio is detected
-                style = "dim" if meter_peaks.get(i, 0) <= AUDIO_THRESHOLD else "default"
-                
-                t.add_row(
-                    f"[{count}]",
-                    f"[{style}]{devices[i]['name']}[/{style}]",
-                    f"[{style}]{sr}Hz | {ch}ch[/{style}]",
-                    f"[{style}]" + "\u2588" * level + f"[/{style}]"
-                )
-                rows[count] = dict(devices[i])
-                rows[count]['idx'] = i
-                count += 1
-
-        return Panel(t, subtitle=f"Selection: {buf}"), rows
-
-    console.print("[yellow]Press number keys to select device, Enter to confirm[/yellow]")
-
-    with Live(build_hw_table()[0], refresh_per_second=10, screen=True) as live:
-        while not selected:
-            try:
-                panel, rows = build_hw_table()
-                live.update(panel)
-
-                if os.name == 'nt':
-                    if msvcrt.kbhit():
-                        c = msvcrt.getch()
-                        if c in [b'\r', b'\n']:
-                            if buf.isdigit() and int(buf) in rows:
-                                selected = rows[int(buf)]
-                            buf = ""
-                        elif c == b'\x08':
-                            buf = buf[:-1]
-                        elif c.isdigit():
-                            buf += c.decode()
-                else:
-                    if select.select([sys.stdin], [], [], 0.05)[0]:
-                        c = get_keypress_unix()
-                        if c in ['\r', '\n']:
-                            if buf.isdigit() and int(buf) in rows:
-                                selected = rows[int(buf)]
-                            buf = ""
-                        elif c == '\x7f':
-                            buf = buf[:-1]
-                        elif c.isdigit():
-                            buf += c
-
-                time.sleep(0.05)
-            except KeyboardInterrupt:
-                raise
-            except Exception as e:
-                console.print(f"[red]Selection error: {e}[/red]")
-                time.sleep(1)
-
-    # Cleanup streams
-    for s in streams:
+    while selected is None:
         try:
-            s.stop()
-            s.close()
-        except Exception:
-            pass
+            raw_choice = console.input(f"[bold yellow]{prompt}:[/bold yellow] ").strip()
+        except EOFError:
+            raw_choice = ""
+
+        if not raw_choice and default_row is not None:
+            raw_choice = str(default_row)
+
+        if raw_choice.isdigit() and int(raw_choice) in rows:
+            selected = rows[int(raw_choice)]
+        else:
+            console.print("[red]Enter one of the input numbers shown above.[/red]")
 
     # Find best FFmpeg name match (Windows DShow only)
     best_name = selected['name']
@@ -1099,18 +1092,12 @@ def discover_hardware(ffmpeg_path: str) -> Tuple[str, int, int, int]:
                 best_name = dshow_name
                 break
 
-    # Save to config
-    cfg.set('Recording', 'ffmpeg_name', best_name)
-    cfg.set('Recording', 'device_id', str(selected['idx']))
-    cfg.set('Recording', 'sample_rate', str(int(selected['default_samplerate'])))
-    cfg.set('Recording', 'channels', str(selected['max_input_channels']))
-
-    try:
-        with file_lock(LOCK_FILE_PATH):
-            with open(CONFIG_FILE_PATH, 'w', encoding='utf-8') as f:
-                cfg.write(f)
-    except Exception as e:
-        console.print(f"[yellow]Could not save config: {e}[/yellow]")
+    save_hardware_config(
+        best_name,
+        selected['idx'],
+        int(selected['default_samplerate']),
+        selected['max_input_channels']
+    )
 
     return best_name, selected['idx'], int(selected['default_samplerate']), selected['max_input_channels']
 
@@ -1510,7 +1497,7 @@ def build_gradient_bar(rms: float, peak: float, width: int = 40, show_peak: bool
 def get_format_description(output_format: str, bit_depth: str, sample_rate: int) -> str:
     """Return an accurate user-facing description of the encoded output."""
     if output_format == 'm4a':
-        return f"M4A AAC-LC 256kbps / {M4A_SAMPLE_RATE}Hz"
+        return f"M4A AAC-LC 320kbps / {M4A_SAMPLE_RATE}Hz"
     if output_format == 'mp3':
         return f"MP3 320kbps / {sample_rate}Hz"
     return f"FLAC {bit_depth}-bit / {sample_rate}Hz"
@@ -1556,20 +1543,46 @@ def main():
         time.sleep(5)
         sys.exit(1)
 
-    # Hardware initialisation
-    hw_ready = cfg.get('Recording', 'ffmpeg_name', fallback='') != ''
+    # Hardware initialisation. PortAudio indices can change after a reboot or
+    # after connecting another interface, so resolve the configured name first.
+    hw_ready = False
+    saved_name = (
+        cfg.get('Recording', 'ffmpeg_name', fallback='').strip()
+        or PREFERRED_INPUT_NAME
+    )
+    try:
+        devices = sd.query_devices()
+        named_device = find_input_device_by_name(devices, saved_name)
 
-    # Validate that saved device_id still exists before trusting config
-    if hw_ready:
-        try:
+        if named_device is not None:
+            resolved_idx, resolved_device = named_device
+            resolved_name = str(resolved_device['name'])
+            resolved_sr = int(resolved_device['default_samplerate'])
+            resolved_ch = int(resolved_device['max_input_channels'])
+            hw_ready = True
+
+            # DShow's capture name is not always identical to PortAudio's name.
+            # Preserve it on Windows; other platforms can safely store the
+            # exact currently detected name and repaired index.
+            if os.name != 'nt':
+                save_hardware_config(
+                    resolved_name, resolved_idx, resolved_sr, resolved_ch
+                )
+        elif os.name == 'nt':
+            # Compatibility with old Windows configs that only stored a DShow
+            # friendly name and a PortAudio index.
             saved_idx = int(cfg['Recording'].get('device_id'))
-            devices = sd.query_devices()
-            if saved_idx >= len(devices) or devices[saved_idx]['max_input_channels'] == 0:
-                console.print("[yellow]Previously saved audio device not found. Re-scanning...[/yellow]")
-                hw_ready = False
-        except Exception:
-            console.print("[yellow]Could not validate saved device. Re-scanning...[/yellow]")
-            hw_ready = False
+            if 0 <= saved_idx < len(devices) and devices[saved_idx]['max_input_channels'] > 0:
+                hw_ready = True
+
+        if not hw_ready:
+            console.print(
+                f"[yellow]Audio input '{saved_name or PREFERRED_INPUT_NAME}' "
+                "was not found. Select an input below.[/yellow]"
+            )
+    except Exception as e:
+        logging.warning(f"Could not resolve saved audio device: {e}")
+        console.print("[yellow]Could not validate saved device. Re-scanning...[/yellow]")
 
     if hw_ready:
         console.print("[yellow]Found existing config. Press SPACE in 5s to re-scan hardware...[/yellow]")
@@ -1590,6 +1603,11 @@ def main():
 
         if rescan:
             hw_name, hw_idx, hw_sr, hw_ch = discover_hardware(args.ffmpeg)
+        elif named_device is not None:
+            hw_name = saved_name if os.name == 'nt' else resolved_name
+            hw_idx = resolved_idx
+            hw_sr = resolved_sr
+            hw_ch = resolved_ch
         else:
             hw_name = cfg['Recording'].get('ffmpeg_name')
             hw_idx = int(cfg['Recording'].get('device_id'))
@@ -1620,7 +1638,7 @@ def main():
             aac_encoder = select_aac_encoder(args.ffmpeg)
             logging.info(
                 f"M4A encoder selected: {aac_encoder} "
-                f"(AAC-LC 256kbps/{M4A_SAMPLE_RATE}Hz)"
+                f"(AAC-LC 320kbps/{M4A_SAMPLE_RATE}Hz)"
             )
         except RuntimeError as e:
             console.print(f"[bold red]Encoder Error: {e}[/bold red]")
@@ -1992,7 +2010,7 @@ def main():
                                     status_items.append(f"{bit_depth}-bit")
                                 else:
                                     status_items.append(
-                                        "256kbps" if output_format == 'm4a' else "320kbps"
+                                        "320kbps"
                                     )
                             if cfg['QualityDisplay'].getboolean('show_channels'):
                                 status_items.append(f"{ch}ch")

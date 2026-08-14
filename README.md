@@ -20,7 +20,7 @@
 - 🎵 Real-Time Recording (M4A/AAC, MP3, or FLAC)
 - 🎯 Track splitting from Spotify playback state and metadata
 - 🎼 Metadata Embedding: title, artist, album, and cover art
-- ⚙️ Portable M4A/AAC-LC at 256 kbit/s and MP3 at 320 kbit/s
+- ⚙️ Portable M4A/AAC-LC and MP3 at 320 kbit/s
 - ⚙️ Background Finalization for smooth capture
 - 📁 File Organization: Automatically sort by Artist/Album
 - 🛡️ Duplicate Detection & Auto-Skip via Blocklist
@@ -67,7 +67,8 @@
    cd SpytoRec
    pip install -r requirements.txt
    ```
-6. Run the script and select the virtual input when prompted:
+6. Run the script. If Loopback exposes an input named **Spotify output for
+   recordings**, SpytoRec selects it automatically:
    ```bash
    python SpytoRec_v8.0.0.py
    ```
@@ -106,12 +107,19 @@ present in `config.ini`, the Spotify Web API is used instead.
 python SpytoRec_v8.0.0.py [--format {m4a,mp3,flac}] [--ffmpeg PATH]
 ```
 
-By default, recordings use M4A with AAC-LC at 256 kbit/s and 44.1 kHz. This is
-the recommended portable profile: it matches Spotify's own AAC web-player
-ceiling, avoids fragile 48 kHz/320 kbit/s combinations on simple players, and
-keeps 1 dB of encoding headroom. On macOS, SpytoRec uses Apple's AudioToolbox
-AAC encoder when FFmpeg provides it; other platforms fall back to FFmpeg's
-native AAC encoder.
+By default, recordings use M4A with AAC-LC at 320 kbit/s and 44.1 kHz, with
+1 dB of encoding headroom. This uses the requested maximum output bitrate; it
+does not invent detail when Spotify supplies a lower-quality source. On macOS,
+SpytoRec uses Apple's AudioToolbox AAC encoder when FFmpeg provides it; other
+platforms fall back to FFmpeg's native AAC encoder.
+
+The configured input is resolved by name instead of trusting PortAudio's
+numeric index, which can change after a reboot or after connecting hardware.
+The initial default is **Spotify output for recordings**; the singular spelling
+**Spotify output for recording** is accepted too. To choose another input,
+press Space during the five-second startup prompt, enter the number shown in
+the hardware table, and press Enter. Pressing Enter without a number accepts
+the recommended Loopback input when it is available.
 
 On macOS, SpytoRec pauses and rewinds each newly detected track until FFmpeg is
 ready, so track intros are not lost. Repeats of the same Spotify track are also
