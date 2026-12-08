@@ -235,7 +235,11 @@ class RecordingTests(unittest.TestCase):
         track = self.track
         second = dict(track, id='second', name='Second song', track_number=2)
         other = dict(track, id='other', album={'name': 'Different album'})
-        playing = iter([track, track, second, other] if album_session else [track, track])
+        mixed = dict(track, id=second['id'], track_number=2)
+        playing = iter(
+            [track, track, track, mixed, second, second, second, other, other]
+            if album_session else [track, track, track]
+        )
         paused = []
 
         class FakeSpotify(rec.MacOSSpotifyClient):
@@ -307,6 +311,28 @@ class RecordingTests(unittest.TestCase):
     def test_spotify_ignores_non_music_items(self):
         with patch.object(rec.MacOSSpotifyClient, '_run_jxa', return_value='{"spotifyUrl": "spotify:episode:test"}'):
             self.assertIsNone(rec.MacOSSpotifyClient().current_playback())
+
+    def test_spotify_transition_does_not_finalize_on_inconsistent_snapshot(self):
+        with patch.object(rec.MacOSSpotifyClient, '_run_jxa', return_value='{"unstable": true}'):
+            self.assertEqual(rec.MacOSSpotifyClient().current_playback(), {'unstable': True})
+
+    def test_spotify_album_artists_and_disc_are_saved_to_flac(self):
+        snapshot = (
+            '{"state":"playing","spotifyUrl":"spotify:track:abc","name":"Title",'
+            '"artist":"Track Artist","album":"Album","albumArtist":"Artist A| Artist B",'
+            '"trackNumber":4,"discNumber":2,"duration":1000}'
+        )
+        with patch.object(rec.MacOSSpotifyClient, '_run_jxa', return_value=snapshot):
+            track = rec.MacOSSpotifyClient().current_playback()['item']
+        path = self.encode(np.zeros((44100, 2), dtype=np.float32))
+        result = rec.finalize(path, self.root / 'out', track, '{title}')
+        self.assertTrue(result['ok'])
+        audio = rec.FLAC(next((self.root / 'out').rglob('*.flac')))
+        self.assertEqual(audio['artist'], ['Track Artist'])
+        self.assertEqual(audio['albumartist'], ['Artist A', 'Artist B'])
+        self.assertEqual(audio['discnumber'], ['2'])
+        self.assertEqual(audio['tracknumber'], ['04'])
+        self.assertNotIn('date', audio)
 
 
 if __name__ == '__main__':

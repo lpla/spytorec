@@ -143,8 +143,10 @@ the hardware table, and press Enter. Pressing Enter without a number accepts
 the recommended Loopback input when it is available.
 
 On macOS, SpytoRec pauses and rewinds each newly detected track until FFmpeg is
-ready, so track intros are not lost. Repeats of the same Spotify track are also
-recognized as a boundary. For M4A, late polling is capped to Spotify's track
+ready, so track intros are not lost. The local adapter checks that Spotify's
+track ID, title and number agree across playback reads before acting on a
+transition. Repeats of the same Spotify track are also recognized as a
+boundary. For M4A, late polling is capped to Spotify's track
 duration. FLAC retains all captured samples, including startup pre-roll and
 the polling interval at a track boundary; splitting is not sample-accurate.
 
@@ -180,7 +182,8 @@ with `source .venv/bin/activate`, or run `.venv/bin/python SpytoRec_v8.0.0.py`.
 - Tracks saved in chosen format and directory
 - M4A, MP3, and FLAC include embedded metadata and album art
 - Duplicate checking by track ID and filename
-- Metadata includes artist, album, and title
+- Metadata includes title, track artist, album, and track number, with album
+  artists, disc number, and release date where the playback source supplies them
 - M4A files are finalized for fast, portable playback
 - Quitting or pausing finalizes the current recording. Substantially shorter
   recordings receive a `.partial` suffix and do not block a later full recording.

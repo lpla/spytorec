@@ -78,7 +78,7 @@ try:
     import numpy as np
     from mutagen.flac import FLAC, Picture
     from mutagen.mp3 import MP3
-    from mutagen.id3 import ID3, TIT2, TPE1, TALB, TYER, TRCK, APIC
+    from mutagen.id3 import ID3, TIT2, TPE1, TPE2, TALB, TYER, TRCK, TPOS, APIC
     from mutagen.mp4 import MP4, MP4Cover
     from spotipy import Spotify
     from spotipy.oauth2 import SpotifyOAuth
@@ -341,18 +341,30 @@ class MacOSSpotifyClient:
 var spotify = Application("Spotify");
 var state = String(spotify.playerState());
 var track = state === "stopped" ? null : spotify.currentTrack();
-JSON.stringify(!track ? {state: state} : {
+function albumArtist(track) {
+    try { return track.albumArtist(); }
+    catch (error) { return ""; }
+}
+var data = !track ? {state: state} : {
     state: state,
+    spotifyUrl: track.spotifyUrl(),
     position: spotify.playerPosition(),
     name: track.name(),
     artist: track.artist(),
     album: track.album(),
+    albumArtist: albumArtist(track),
     duration: track.duration(),
     trackNumber: track.trackNumber(),
     discNumber: track.discNumber(),
-    spotifyUrl: track.spotifyUrl(),
     artworkUrl: track.artworkUrl()
-});
+};
+if (track && (data.spotifyUrl !== track.spotifyUrl() ||
+              data.trackNumber !== track.trackNumber() ||
+              data.name !== track.name() ||
+              state !== String(spotify.playerState()))) {
+    data.unstable = true;
+}
+JSON.stringify(data);
 '''
 
     @staticmethod
@@ -383,6 +395,9 @@ JSON.stringify(!track ? {state: state} : {
         except (TypeError, json.JSONDecodeError) as exc:
             raise RuntimeError("Spotify returned invalid playback information") from exc
 
+        if data.get('unstable'):
+            return {'unstable': True}
+
         spotify_url = data.get('spotifyUrl') or ''
         if not spotify_url.startswith(('spotify:track:', 'spotify:local:')):
             return None
@@ -393,17 +408,21 @@ JSON.stringify(!track ? {state: state} : {
         artwork_url = data.get('artworkUrl') or ''
         images = [{'url': artwork_url}] if artwork_url else []
         track = {
-            'id': track_id,
+            'id': spotify_url if spotify_url.startswith('spotify:local:') else track_id,
             'name': data.get('name') or 'Unknown title',
             'artists': [{'name': data.get('artist') or 'Unknown artist'}],
             'album': {
                 'name': data.get('album') or 'Unknown album',
+                'artists': [
+                    {'name': name.strip()} for name in (data.get('albumArtist') or '').split('|')
+                    if name.strip()
+                ],
                 'release_date': '',
                 'images': images
             },
             'duration_ms': int(data.get('duration') or 1),
             'track_number': int(data.get('trackNumber') or 0),
-            'disc_number': int(data.get('discNumber') or 1)
+            'disc_number': int(data.get('discNumber') or 0)
         }
         return {
             'is_playing': data.get('state') == 'playing',
@@ -1242,6 +1261,48 @@ def get_final_path(out_dir: Path, track_info: Dict, naming_format: str, output_f
     return target_dir, final_path
 
 
+def track_identity(track: Dict) -> tuple:
+    """Fields that must agree before a playback transition can be acted on."""
+    return (
+        track['id'], track['name'], track['album']['name'],
+        track.get('disc_number'), track.get('track_number'), track.get('duration_ms'),
+        tuple(artist['name'] for artist in track['artists'])
+    )
+
+
+def is_playing_track(playback) -> bool:
+    return bool(
+        playback and playback.get('is_playing') and playback.get('item')
+        and playback['item'].get('type', 'track') == 'track'
+    )
+
+
+def confirm_local_transition(sp, playback):
+    """Confirm a new track before pausing or seeking on Spotify for macOS."""
+    time.sleep(0.15)
+    confirmed = spotify_with_retry(sp)
+    if not is_playing_track(confirmed) or track_identity(confirmed['item']) != track_identity(playback['item']):
+        logging.info('Waiting for Spotify track metadata to settle')
+        return None
+    return confirmed
+
+
+def write_flac_tags(audio, track_info: Dict) -> None:
+    audio['title'] = track_info['name']
+    audio['artist'] = [artist['name'] for artist in track_info['artists']]
+    audio['album'] = track_info['album']['name']
+    album_artists = [artist['name'] for artist in track_info['album'].get('artists', [])]
+    if album_artists:
+        audio['albumartist'] = album_artists
+    if track_info.get('track_number'):
+        audio['tracknumber'] = str(track_info['track_number']).zfill(2)
+    if track_info.get('disc_number'):
+        audio['discnumber'] = str(track_info['disc_number'])
+    date = track_info['album'].get('release_date')
+    if date:
+        audio['date'] = date
+
+
 def finalize(
     temp_file: Path,
     out_dir: Path,
@@ -1312,8 +1373,11 @@ def finalize(
             final_path = final_path.with_name(f'{final_path.stem}.partial{final_path.suffix}')
             logging.warning(f'Keeping partial recording ({measured_duration:.2f}s): {final_path.name}')
         target_dir.mkdir(parents=True, exist_ok=True)
-        year = (track_info['album'].get('release_date') or '')[:4]
+        date = track_info['album'].get('release_date') or ''
         track_no = str(track_info.get('track_number', 0)).zfill(2)
+        disc_no = int(track_info.get('disc_number') or 0)
+        artists = [artist['name'] for artist in track_info['artists']]
+        album_artists = [artist['name'] for artist in track_info['album'].get('artists', [])]
 
         # Handle existing files
         if final_path.exists():
@@ -1328,31 +1392,33 @@ def finalize(
             if audio.tags is None:
                 audio.add_tags()
             audio.tags.add(TIT2(encoding=3, text=track_info['name']))
-            audio.tags.add(TPE1(encoding=3, text=track_info['artists'][0]['name']))
+            audio.tags.add(TPE1(encoding=3, text=artists))
+            if album_artists:
+                audio.tags.add(TPE2(encoding=3, text=album_artists))
             audio.tags.add(TALB(encoding=3, text=track_info['album']['name']))
-            if year:
-                audio.tags.add(TYER(encoding=3, text=year))
+            if date:
+                audio.tags.add(TYER(encoding=3, text=date[:4]))
             audio.tags.add(TRCK(encoding=3, text=track_no))
+            if disc_no:
+                audio.tags.add(TPOS(encoding=3, text=str(disc_no)))
         elif output_format == 'm4a':
             audio = MP4(temp_file)
             if audio.tags is None:
                 audio.add_tags()
             audio['\xa9nam'] = [track_info['name']]
-            audio['\xa9ART'] = [track_info['artists'][0]['name']]
+            audio['\xa9ART'] = artists
+            if album_artists:
+                audio['aART'] = album_artists
             audio['\xa9alb'] = [track_info['album']['name']]
-            if year:
-                audio['\xa9day'] = [year]
+            if date:
+                audio['\xa9day'] = [date]
             audio['trkn'] = [(int(track_info.get('track_number', 0)), 0)]
-            audio['disk'] = [(int(track_info.get('disc_number', 1)), 0)]
+            if disc_no:
+                audio['disk'] = [(disc_no, 0)]
         else:
             # Load and tag the FLAC file
             audio = FLAC(temp_file)
-            audio['title'] = track_info['name']
-            audio['artist'] = track_info['artists'][0]['name']
-            audio['album'] = track_info['album']['name']
-            if year:
-                audio['date'] = year
-            audio['tracknumber'] = track_no
+            write_flac_tags(audio, track_info)
 
         # Add album art with content-type and size validation
         if not cfg['Recording'].getboolean('force_safe_mode'):
@@ -1815,6 +1881,7 @@ def main():
     # Main loop variables
     current_track = None
     current_id = None
+    is_local_playback = isinstance(sp, MacOSSpotifyClient)
     last_progress_ms = 0
     album_last_playing = None
     temp_file = None
@@ -1862,11 +1929,23 @@ def main():
                         stop_event.set()
                         break
 
-                    playing_track = (
-                        playback and playback.get('is_playing')
-                        and playback.get('item')
-                        and playback['item'].get('type', 'track') == 'track'
-                    )
+                    if playback and playback.get('unstable'):
+                        time.sleep(0.15)
+                        continue
+
+                    playing_track = is_playing_track(playback)
+                    if is_local_playback and playing_track:
+                        candidate = playback['item']
+                        if current_track and candidate['id'] == current_id and track_identity(candidate) != track_identity(current_track):
+                            # Spotify briefly reuses an ID with fields from its
+                            # neighbor. Never use that sample to detect a wrap.
+                            time.sleep(0.15)
+                            continue
+                        position = playback.get('progress_ms', 0)
+                        if candidate['id'] != current_id or position + 2000 < last_progress_ms:
+                            playback = confirm_local_transition(sp, playback)
+                            if playback is None:
+                                continue
                     if args.album:
                         if playing_track and playback['item']['album']['name'] != args.album:
                             if album_last_playing is not None and isinstance(sp, MacOSSpotifyClient):
@@ -1896,7 +1975,7 @@ def main():
                         # Handle both a new ID and the same track wrapping to
                         # zero when Spotify repeat-one is enabled.
                         if track_id != current_id or track_restarted:
-                            restart_local_playback = isinstance(sp, MacOSSpotifyClient)
+                            restart_local_playback = is_local_playback
                             if restart_local_playback:
                                 # Freeze the new track immediately. Finalising the
                                 # previous file can take seconds; rewinding here
