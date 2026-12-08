@@ -1,0 +1,18 @@
+# Tested on macOS with Python 3.13. Requires Python 3.12+ for this NumPy build.
+# For older supported Python versions use requirements.txt instead.
+certifi==2026.11.20
+cffi==2.1.1
+charset-normalizer==3.5.3
+idna==3.21
+markdown-it-py==4.3.0
+mdurl==0.1.2
+mutagen==1.48.1
+numpy==2.5.5
+pycparser==3.12
+Pygments==2.21.0
+redis==8.2.0
+requests==2.34.2
+rich==15.0.0
+sounddevice==0.5.6
+spotipy==2.26.0
+urllib3==2.8.0

@@ -7,6 +7,7 @@ __pycache__/
 *.env
 env/
 venv/
+.venv/
 ENV/
 # Distribution / packaging
 .Python
@@ -42,6 +43,7 @@ spyto.lock
 .tmp_*.flac
 .tmp_*.m4a
 .tmp_*.mp3
+.cache*
 
 # IDE / Editor specific
 .DS_Store

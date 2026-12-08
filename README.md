@@ -20,7 +20,7 @@
 - 🎵 Real-Time Recording (M4A/AAC, MP3, or FLAC)
 - 🎯 Track splitting from Spotify playback state and metadata
 - 🎼 Metadata Embedding: title, artist, album, and cover art
-- ⚙️ Portable M4A/AAC-LC and MP3 at 320 kbit/s
+- ⚙️ Default FLAC at 24-bit/44.1 kHz; optional M4A/AAC-LC and MP3 at 320 kbit/s
 - ⚙️ Background Finalization for smooth capture
 - 📁 File Organization: Automatically sort by Artist/Album
 - 🛡️ Duplicate Detection & Auto-Skip via Blocklist
@@ -34,7 +34,7 @@
 
 ### 🪟 Windows
 
-1. Install **Python 3.7+** from [python.org](https://www.python.org/downloads/windows/)
+1. Install **Python 3.10+** from [python.org](https://www.python.org/downloads/windows/)
 2. Install **FFmpeg**:
    - Download from [gyan.dev FFmpeg builds](https://www.gyan.dev/ffmpeg/builds/)
    - Extract it and add the `/bin` folder to your `PATH`
@@ -54,7 +54,7 @@
 
 ### 🍏 macOS
 
-1. Install **Python 3.7+** (via [Homebrew](https://brew.sh/) or [python.org](https://www.python.org/downloads/macos/))
+1. Install **Python 3.10+** (3.12+ recommended, via [Homebrew](https://brew.sh/) or [python.org](https://www.python.org/downloads/macos/))
 2. Install **FFmpeg**:
    ```bash
    brew install ffmpeg
@@ -65,7 +65,9 @@
    ```bash
    git clone https://github.com/YOUR_USERNAME/SpytoRec.git
    cd SpytoRec
-   pip install -r requirements.txt
+   python3 -m venv .venv
+   source .venv/bin/activate
+   python -m pip install -r requirements.txt
    ```
 6. Run the script. If Loopback exposes an input named **Spotify output for
    recordings**, SpytoRec selects it automatically:
@@ -82,10 +84,9 @@ present in `config.ini`, the Spotify Web API is used instead.
 
 ### 🐧 Linux (PulseAudio)
 
-1. Install **Python 3.7+**, `ffmpeg`, and `pavucontrol`:
+1. Install **Python 3.10+**, `ffmpeg`, and `pavucontrol`:
    ```bash
    sudo apt update && sudo apt install python3 ffmpeg pavucontrol python3-pip
-   pip install spotipy requests mutagen rich
    ```
 2. Load PulseAudio null sink:
    ```bash
@@ -96,6 +97,9 @@ present in `config.ini`, the Spotify Web API is used instead.
    ```bash
    git clone https://github.com/YOUR_USERNAME/SpytoRec.git
    cd SpytoRec
+   python3 -m venv .venv
+   source .venv/bin/activate
+   python -m pip install -r requirements.txt
    python3 SpytoRec_v8.0.0.py
    ```
 
@@ -107,11 +111,28 @@ present in `config.ini`, the Spotify Web API is used instead.
 python SpytoRec_v8.0.0.py [--format {m4a,mp3,flac}] [--ffmpeg PATH]
 ```
 
-By default, recordings use M4A with AAC-LC at 320 kbit/s and 44.1 kHz, with
-1 dB of encoding headroom. This uses the requested maximum output bitrate; it
-does not invent detail when Spotify supplies a lower-quality source. On macOS,
-SpytoRec uses Apple's AudioToolbox AAC encoder when FFmpeg provides it; other
-platforms fall back to FFmpeg's native AAC encoder.
+New configurations default to **FLAC, 24-bit, 44.1 kHz, stereo**, matching
+[Spotify Premium's maximum lossless format](https://support.spotify.com/uk/article/lossless-audio-quality/).
+FLAC uses a variable bitrate, so there is no 320 kbit/s cap. The FLAC path does
+not attenuate, normalize or remove silence. Existing configurations retain
+their chosen format: set `output_format = flac` and `bit_depth = 24` in the
+`[Recording]` section of `config.ini` to switch an existing installation.
+
+On macOS, the input is requested at a native 44.1 kHz. If only another input
+rate works, the recorder logs the fallback and FFmpeg resamples FLAC output
+to 44.1 kHz. Input and PCM pipe channel counts always agree and are limited
+to the first two channels of the selected interface.
+
+This records decoded audio from the virtual device. FLAC preserves that
+captured PCM, but does not recover the original Spotify FLAC file or verify
+the source's quality. Select Lossless in Spotify; volume, normalization, EQ,
+crossfade, device mixing and sample-rate conversion can all alter the PCM
+before it reaches the recorder. For source fidelity, disable those effects,
+use unity volume and route only Spotify into a 44.1 kHz Loopback device.
+
+M4A remains available as AAC-LC at 320 kbit/s and 44.1 kHz with 1 dB of
+encoding headroom. macOS prefers Apple's AudioToolbox encoder; other systems
+fall back to FFmpeg's native AAC encoder. MP3 remains at 320 kbit/s.
 
 The configured input is resolved by name instead of trusting PortAudio's
 numeric index, which can change after a reboot or after connecting hardware.
@@ -123,8 +144,9 @@ the recommended Loopback input when it is available.
 
 On macOS, SpytoRec pauses and rewinds each newly detected track until FFmpeg is
 ready, so track intros are not lost. Repeats of the same Spotify track are also
-recognized as a boundary, and late polling is capped to Spotify's track
-duration so the next intro is not appended to the previous file.
+recognized as a boundary. For M4A, late polling is capped to Spotify's track
+duration. FLAC retains all captured samples, including startup pre-roll and
+the polling interval at a track boundary; splitting is not sample-accurate.
 
 During recording, one PortAudio stream owns the virtual input and sends the same
 PCM blocks to both the dashboard meters and FFmpeg. This avoids FFmpeg's
@@ -138,10 +160,13 @@ Use `--format` to override the configured format for one session:
 ## 🧪 Example Commands
 
 ```bash
-python SpytoRec_v8.0.0.py               # M4A by default
+python SpytoRec_v8.0.0.py               # FLAC 24-bit/44.1 kHz by default
 python SpytoRec_v8.0.0.py --format mp3  # MP3 at 320 kbit/s
-python SpytoRec_v8.0.0.py --format flac # Lossless archive output
+python SpytoRec_v8.0.0.py --format m4a  # AAC-LC at 320 kbit/s
 ```
+
+After opening a new terminal on macOS/Linux, activate the environment again
+with `source .venv/bin/activate`, or run `.venv/bin/python SpytoRec_v8.0.0.py`.
 
 ---
 
@@ -152,6 +177,28 @@ python SpytoRec_v8.0.0.py --format flac # Lossless archive output
 - Duplicate checking by track ID and filename
 - Metadata includes artist, album, and title
 - M4A files are finalized for fast, portable playback
+- Quitting or pausing finalizes the current recording. Substantially shorter
+  recordings receive a `.partial` suffix and do not block a later full recording.
+- Capture losses stop the session instead of being silently accepted. Files
+  that fail finalization are retained as `.tmp_*` files for recovery.
+
+## Dependency maintenance and checks
+
+`requirements.txt` contains supported version ranges; Python 3.10+ is required
+by the current Requests/Mutagen dependencies. `requirements-lock.txt` records
+the full environment tested on macOS with Python 3.13, including NumPy 2.5.5
+and sounddevice 0.5.6. Use Python 3.12+ with that lock file:
+
+```bash
+python -m pip install -r requirements-lock.txt
+python -m pip check
+python -m unittest discover -s tests -v
+```
+
+The regression checks require FFmpeg and cover exact 24-bit FLAC round trips,
+resampling duration/pitch, input failures, metadata, recovery and quitting
+during a recording. External Spotify playback and hardware are simulated in
+the main-loop check; the encoder and generated audio files are real.
 
 ---
 
