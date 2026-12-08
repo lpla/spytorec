@@ -146,9 +146,14 @@ On macOS, SpytoRec pauses and rewinds each newly detected track until FFmpeg is
 ready, so track intros are not lost. The local adapter checks that Spotify's
 track ID, title and number agree across playback reads before acting on a
 transition. Repeats of the same Spotify track are also recognized as a
-boundary. For M4A, late polling is capped to Spotify's track
-duration. FLAC retains all captured samples, including startup pre-roll and
-the polling interval at a track boundary; splitting is not sample-accurate.
+boundary. Local macOS FLAC sessions align Spotify's playback position to the
+captured sample count and remove the trailing audio picked up while the
+player changes track. A nearby interval of digital silence takes precedence
+over the clock estimate. Kept samples are encoded losslessly and startup
+pre-roll is retained. Gapless transitions without a silence interval depend
+on the accuracy of Spotify's playback clock. A discontinuity such as a
+manual seek invalidates the estimated boundary for that capture.
+M4A uses its existing duration cap.
 
 During recording, one PortAudio stream owns the virtual input and sends the same
 PCM blocks to both the dashboard meters and FFmpeg. This avoids FFmpeg's

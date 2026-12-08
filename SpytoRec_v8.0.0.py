@@ -221,6 +221,7 @@ audio_writer_queue = None
 audio_writer_thread = None
 audio_writer_error = None
 audio_queue_drops = 0
+audio_frames_queued = 0
 current_track_id_ref = None
 ffmpeg_process = None
 ffmpeg_lock = threading.Lock()
@@ -348,7 +349,6 @@ function albumArtist(track) {
 var data = !track ? {state: state} : {
     state: state,
     spotifyUrl: track.spotifyUrl(),
-    position: spotify.playerPosition(),
     name: track.name(),
     artist: track.artist(),
     album: track.album(),
@@ -363,6 +363,10 @@ if (track && (data.spotifyUrl !== track.spotifyUrl() ||
               data.name !== track.name() ||
               state !== String(spotify.playerState()))) {
     data.unstable = true;
+}
+if (track && !data.unstable) {
+    data.position = spotify.playerPosition();
+    if (data.spotifyUrl !== track.spotifyUrl()) data.unstable = true;
 }
 JSON.stringify(data);
 '''
@@ -911,7 +915,7 @@ def live_monitor_callback(indata, frames, time_info, status) -> None:
 
 def recording_audio_callback(indata, frames, time_info, status) -> None:
     """Meter and enqueue one PCM block from the single capture stream."""
-    global audio_queue_drops, audio_writer_error
+    global audio_queue_drops, audio_writer_error, audio_frames_queued
 
     if status:
         # PortAudio can lose input samples without filling our Python queue.
@@ -924,6 +928,7 @@ def recording_audio_callback(indata, frames, time_info, status) -> None:
     try:
         if audio_writer_queue is not None:
             audio_writer_queue.put_nowait(indata.tobytes())
+            audio_frames_queued += frames
     except queue.Full:
         audio_queue_drops += 1
 
@@ -954,7 +959,7 @@ def audio_pipe_writer(proc: subprocess.Popen, pcm_queue: queue.Queue) -> None:
 def start_recording_stream(idx: int, sr: int, ch: int, proc: subprocess.Popen) -> bool:
     """Capture once with PortAudio and feed both meters and FFmpeg."""
     global active_monitor_stream, audio_writer_queue, audio_writer_thread
-    global audio_writer_error, audio_queue_drops
+    global audio_writer_error, audio_queue_drops, audio_frames_queued
 
     if ch < 2 and cfg['SafetyChecks'].getboolean('validate_stereo'):
         logging.error("Stereo validation failed: need at least 2 channels")
@@ -966,6 +971,7 @@ def start_recording_stream(idx: int, sr: int, ch: int, proc: subprocess.Popen) -
             raise RuntimeError('The previous audio writer is still running')
         audio_writer_error = None
         audio_queue_drops = 0
+        audio_frames_queued = 0
         audio_writer_queue = queue.Queue(maxsize=512)
         audio_writer_thread = threading.Thread(
             target=audio_pipe_writer,
@@ -1303,13 +1309,102 @@ def write_flac_tags(audio, track_info: Dict) -> None:
         audio['date'] = date
 
 
+class CaptureTrackClock:
+    """Relate Spotify's track position to the PCM frame counter."""
+
+    def __init__(self, sample_rate: int):
+        self.sample_rate = sample_rate
+        self.offsets = deque(maxlen=7)
+        self.continuous = True
+
+    def observe(self, progress_ms: int, frames: int) -> None:
+        if progress_ms <= 0 or not self.continuous:
+            return
+        offset = frames - round(progress_ms * self.sample_rate / 1000)
+        if not self.offsets and abs(offset) > 5 * self.sample_rate:
+            self.continuous = False
+        elif len(self.offsets) >= 2 and abs(offset - np.median(self.offsets)) > self.sample_rate * 0.35:
+            # A seek or playback stall breaks the duration-to-PCM mapping.
+            self.continuous = False
+        else:
+            self.offsets.append(offset)
+
+    def end_sample(self, duration_ms: int, output_rate: int) -> Optional[int]:
+        if not self.continuous or not self.offsets or duration_ms <= 0:
+            return None
+        start = np.median(self.offsets) / self.sample_rate
+        return round((start + duration_ms / 1000) * output_rate)
+
+
+def decode_flac_slice(path: Path, start: int, end: int, channels: int, ffmpeg_path: str) -> np.ndarray:
+    """Decode by sample range, including FLAC files without a seek table."""
+    data = subprocess.run(
+        [ffmpeg_path, '-nostdin', '-v', 'error', '-xerror', '-i', str(path),
+         '-map', '0:a:0', '-af', f'atrim=start_sample={start}:end_sample={end}',
+         '-f', 's32le', 'pipe:1'],
+        check=True, capture_output=True, timeout=60,
+    ).stdout
+    return np.frombuffer(data, dtype='<i4').reshape(-1, channels)
+
+
+def find_flac_end(path: Path, info, estimate: int, ffmpeg_path: str) -> int:
+    """Prefer a nearby digital-silence interval over a clock-only cut."""
+    rate = info.sample_rate
+    total = info.total_samples
+    if estimate >= total:
+        return total
+    if estimate <= 0:
+        raise ValueError('Invalid FLAC track boundary')
+    start = max(0, estimate - rate)
+    end = min(total, estimate + rate)
+    pcm = decode_flac_slice(path, start, end, info.channels, ffmpeg_path)
+    silent = np.all(pcm == 0, axis=1)
+    edges = np.flatnonzero(np.diff(np.r_[False, silent, False]))
+    candidates = []
+    for left, right in zip(edges[::2], edges[1::2]):
+        if right - left < rate * 0.1:
+            continue
+        cut = min(max(estimate, start + int(left)), start + int(right) - 1)
+        if abs(cut - estimate) <= rate * 0.35:
+            candidates.append(cut)
+    return min(candidates, key=lambda cut: abs(cut - estimate), default=estimate)
+
+
+def write_flac_prefix(source: Path, target: Path, end_sample: int, ffmpeg_path: str = 'ffmpeg') -> None:
+    """Copy the selected PCM samples losslessly, including all tags and artwork."""
+    original = FLAC(source)
+    info = original.info
+    if not 0 < end_sample <= info.total_samples:
+        raise ValueError('FLAC end sample is outside the source')
+    subprocess.run(
+        [ffmpeg_path, '-nostdin', '-v', 'error', '-xerror', '-n', '-i', str(source),
+         '-map', '0:a:0', '-af', f'atrim=end_sample={end_sample}',
+         '-c:a', 'flac', '-sample_fmt', 's16' if info.bits_per_sample <= 16 else 's32',
+         '-bits_per_raw_sample', str(info.bits_per_sample), '-compression_level', '8', str(target)],
+        check=True, capture_output=True, timeout=120,
+    )
+    trimmed = FLAC(target)
+    result = trimmed.info
+    if (result.total_samples, result.sample_rate, result.channels, result.bits_per_sample) != (
+        end_sample, info.sample_rate, info.channels, info.bits_per_sample
+    ):
+        raise RuntimeError('Trimmed FLAC has an unexpected PCM format or length')
+    trimmed.clear()
+    if original.tags:
+        trimmed.update(original.tags)
+    for picture in original.pictures:
+        trimmed.add_picture(picture)
+    trimmed.save()
+
+
 def finalize(
     temp_file: Path,
     out_dir: Path,
     track_info: Dict,
     naming_format: str,
     output_format: str = 'flac',
-    ffmpeg_path: str = 'ffmpeg'
+    ffmpeg_path: str = 'ffmpeg',
+    flac_end_sample: Optional[int] = None,
 ) -> Dict:
     """Tags and moves the recorded file with integrity checking.
     Returns a dict with 'ok': bool, 'size_mb': float, 'path': str on success,
@@ -1336,6 +1431,20 @@ def finalize(
         # second late. Cap M4A audio at Spotify's authoritative duration so the
         # next intro (or the start of a repeated track) is never appended.
         expected_duration = float(track_info.get('duration_ms') or 0) / 1000.0
+        if output_format == 'flac' and flac_end_sample is not None:
+            info = recorded_audio.info
+            cut = find_flac_end(temp_file, info, flac_end_sample, ffmpeg_path)
+            if cut < info.total_samples:
+                trimmed_file = temp_file.with_name(f'{temp_file.stem}.boundary.flac')
+                try:
+                    write_flac_prefix(temp_file, trimmed_file, cut, ffmpeg_path)
+                    trimmed_file.replace(temp_file)
+                finally:
+                    trimmed_file.unlink(missing_ok=True)
+                removed = (info.total_samples - cut) / info.sample_rate
+                measured_duration = cut / info.sample_rate
+                logging.info(f'Removed {removed:.3f}s after FLAC track boundary')
+
         if output_format == 'm4a' and expected_duration > 0:
             if measured_duration > expected_duration + 0.10:
                 trimmed_file = temp_file.with_name(
@@ -1882,6 +1991,7 @@ def main():
     current_track = None
     current_id = None
     is_local_playback = isinstance(sp, MacOSSpotifyClient)
+    capture_clock = None
     last_progress_ms = 0
     album_last_playing = None
     temp_file = None
@@ -1908,6 +2018,18 @@ def main():
     kb = KBHit()
     kb.set_cbreak()
 
+    def finish_current_capture():
+        if not temp_file or not current_track:
+            return {'ok': False}
+        end_sample = (
+            capture_clock.end_sample(current_track['duration_ms'], FLAC_SAMPLE_RATE)
+            if capture_clock else None
+        )
+        return finalize(
+            temp_file, out_dir, current_track, naming_format, output_format,
+            args.ffmpeg, flac_end_sample=end_sample
+        )
+
     set_state(STATE_MONITORING)
 
     try:
@@ -1916,6 +2038,7 @@ def main():
                 try:
                     # Get playback info with retry
                     playback = spotify_with_retry(sp)
+                    playback_frames = audio_frames_queued
 
                     if ffmpeg_process and (
                         audio_queue_drops or audio_writer_error
@@ -1993,10 +2116,7 @@ def main():
                                     ffmpeg_process = None
 
                                 if temp_file and current_track:
-                                    result = finalize(
-                                        temp_file, out_dir, current_track, naming_format,
-                                        output_format, args.ffmpeg
-                                    )
+                                    result = finish_current_capture()
                                     if result['ok']:
                                         track_history.append({'name': current_track['name'], 'artist': current_track['artists'][0]['name'], 'size': result['size_mb'], 'status': 'ok'})
                                         session_tracks_ok += 1
@@ -2005,6 +2125,7 @@ def main():
                                         track_history.append({'name': current_track['name'], 'artist': current_track['artists'][0]['name'], 'size': 0, 'status': 'fail'})
                                         failed_recordings.append(current_track['name'])
                                     temp_file = None
+                                    capture_clock = None
 
                             # Check for duplicates before starting recording
                             _, predicted_path = get_final_path(out_dir, track, naming_format, output_format)
@@ -2124,6 +2245,10 @@ def main():
                                 current_id = track_id
                                 current_track_id_ref = track_id
 
+                                capture_clock = (
+                                    CaptureTrackClock(sr)
+                                    if restart_local_playback and output_format == 'flac' else None
+                                )
                                 set_state(STATE_RECORDING)
                                 logging.info(f"Started recording: {track['name']} - {track['artists'][0]['name']}")
 
@@ -2149,6 +2274,9 @@ def main():
                                 console.print(f'[red]Could not start recording: {escape(str(e))}[/red]')
                                 stop_event.set()
                                 break
+
+                        elif capture_clock:
+                            capture_clock.observe(progress_ms, playback_frames)
 
                         # Build UI display (cache file_size to ~1Hz instead of 10Hz)
                         now = time.time()
@@ -2284,10 +2412,7 @@ def main():
                                 ffmpeg_process = None
 
                             if temp_file and current_track:
-                                result = finalize(
-                                    temp_file, out_dir, current_track, naming_format,
-                                    output_format, args.ffmpeg
-                                )
+                                result = finish_current_capture()
                                 if result['ok']:
                                     track_history.append({'name': current_track['name'], 'artist': current_track['artists'][0]['name'], 'size': result['size_mb'], 'status': 'ok'})
                                     session_tracks_ok += 1
@@ -2305,6 +2430,7 @@ def main():
 
                             temp_file = None
                             current_track = None
+                            capture_clock = None
                             current_id = None
                             current_track_id_ref = None
                             set_state(STATE_IDLE)
@@ -2394,10 +2520,7 @@ def main():
             safely_stop_ffmpeg(ffmpeg_process)
             ffmpeg_process = None
         if temp_file and current_track:
-            result = finalize(
-                temp_file, out_dir, current_track, naming_format,
-                output_format, args.ffmpeg
-            )
+            result = finish_current_capture()
             if result['ok']:
                 session_tracks_ok += 1
                 session_total_bytes += int(result['size_mb'] * 1024 * 1024)
