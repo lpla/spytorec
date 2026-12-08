@@ -221,18 +221,30 @@ class RecordingTests(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which('ffmpeg'), 'FFmpeg required')
     def test_quit_during_recording_flushes_and_finalizes(self):
+        self.run_recording_loop(album_session=False)
+
+    @unittest.skipUnless(shutil.which('ffmpeg'), 'FFmpeg required')
+    def test_album_records_next_song_and_stops_before_other_album(self):
+        self.run_recording_loop(album_session=True)
+
+    def run_recording_loop(self, album_session):
         # Run the real main loop and FFmpeg; replace only external playback,
         # keyboard and physical audio with a paced stereo input.
         device = {'name': rec.PREFERRED_INPUT_NAME, 'max_input_channels': 8, 'default_samplerate': 48000}
         self.track['duration_ms'] = 30000
         track = self.track
+        second = dict(track, id='second', name='Second song', track_number=2)
+        other = dict(track, id='other', album={'name': 'Different album'})
+        playing = iter([track, track, second, other] if album_session else [track, track])
+        paused = []
 
         class FakeSpotify(rec.MacOSSpotifyClient):
             def current_playback(self):
-                return {'is_playing': True, 'item': track, 'progress_ms': 0}
+                item = next(playing, other)
+                return {'is_playing': True, 'item': item, 'progress_ms': 0}
 
             def pause(self):
-                pass
+                paused.append(True)
 
             def play(self):
                 pass
@@ -262,7 +274,7 @@ class RecordingTests(unittest.TestCase):
                 pass
 
         keyboard = unittest.mock.Mock()
-        keyboard.kbhit.return_value = True
+        keyboard.kbhit.return_value = not album_session
         keyboard.getch.return_value = 'q'
         self.config['Recording']['ffmpeg_name'] = rec.PREFERRED_INPUT_NAME
         with patch.object(rec, 'load_config', return_value=self.config), \
@@ -272,16 +284,29 @@ class RecordingTests(unittest.TestCase):
              patch.object(rec.sd, 'check_input_settings'), \
              patch.object(rec.sd, 'InputStream', FakeStream), \
              patch.object(rec.sys, 'platform', 'darwin'), \
-             patch.object(rec.sys, 'argv', ['spytorec']), \
+             patch.object(rec.sys, 'argv', ['spytorec', '--album', 'Test album'] if album_session else ['spytorec']), \
              patch.object(rec.sys.stdin, 'isatty', return_value=False):
             rec.main()
         files = list((self.root / 'out').rglob('*.flac'))
-        self.assertEqual(len(files), 1)
-        self.assertTrue(files[0].name.endswith('.partial.flac'))
-        self.assertEqual(rec.FLAC(files[0]).info.bits_per_sample, 24)
+        self.assertEqual(len(files), 2 if album_session else 1)
+        if album_session:
+            self.assertEqual({file.parent.name for file in files}, {'Test album'})
+            self.assertEqual({rec.FLAC(file)['title'][0] for file in files}, {track['name'], second['name']})
+            self.assertEqual(len(paused), 3)
+        for file in files:
+            self.assertTrue(file.name.endswith('.partial.flac'))
+            self.assertEqual(rec.FLAC(file).info.bits_per_sample, 24)
         self.assertIsNone(rec.ffmpeg_process)
         self.assertIsNone(rec.audio_writer_thread)
-        self.assertFalse(list((self.root / 'out').glob('.tmp_*')))
+        self.assertFalse(list((self.root / 'out').rglob('.tmp_*')))
+
+    def test_spotify_stopped_without_track(self):
+        with patch.object(rec.MacOSSpotifyClient, '_run_jxa', return_value='{"state": "stopped"}'):
+            self.assertIsNone(rec.MacOSSpotifyClient().current_playback())
+
+    def test_spotify_ignores_non_music_items(self):
+        with patch.object(rec.MacOSSpotifyClient, '_run_jxa', return_value='{"spotifyUrl": "spotify:episode:test"}'):
+            self.assertIsNone(rec.MacOSSpotifyClient().current_playback())
 
 
 if __name__ == '__main__':

@@ -163,6 +163,7 @@ M4A_SAMPLE_RATE = 44100
 M4A_BITRATE = '320k'
 M4A_HEADROOM_DB = -1.0
 FLAC_SAMPLE_RATE = 44100
+ALBUM_IDLE_TIMEOUT = 30
 PREFERRED_INPUT_NAME = 'Spotify output for recordings'
 
 console = Console()
@@ -338,9 +339,10 @@ class MacOSSpotifyClient:
 
     _PLAYBACK_SCRIPT = r'''
 var spotify = Application("Spotify");
-var track = spotify.currentTrack();
-JSON.stringify({
-    state: String(spotify.playerState()),
+var state = String(spotify.playerState());
+var track = state === "stopped" ? null : spotify.currentTrack();
+JSON.stringify(!track ? {state: state} : {
+    state: state,
     position: spotify.playerPosition(),
     name: track.name(),
     artist: track.artist(),
@@ -382,6 +384,8 @@ JSON.stringify({
             raise RuntimeError("Spotify returned invalid playback information") from exc
 
         spotify_url = data.get('spotifyUrl') or ''
+        if not spotify_url.startswith(('spotify:track:', 'spotify:local:')):
+            return None
         track_id = spotify_url.rsplit(':', 1)[-1] if spotify_url else ''
         if not track_id or not data.get('name'):
             return None
@@ -1480,7 +1484,7 @@ def spotify_with_retry(sp, max_retries=3):
                 time.sleep(1)
             else:
                 raise
-    return None
+    raise RuntimeError('Spotify did not return playback state after repeated rate limits')
 
 
 # --- 5. UI HELPER FUNCTIONS ---
@@ -1605,6 +1609,7 @@ def main():
     # Parse arguments
     parser = argparse.ArgumentParser(description=f'SpytoRec v{SCRIPT_VERSION} - Spotify Recording Tool')
     parser.add_argument('--ffmpeg', default='ffmpeg', help='Path to ffmpeg executable')
+    parser.add_argument('--album', help='Record only this album and exit on its end or after 30 seconds idle')
     parser.add_argument(
         '--format',
         dest='output_format',
@@ -1624,6 +1629,10 @@ def main():
 
     # Setup directories
     out_dir = resolve_path(cfg['Recording'].get('output_directory', 'Recordings'))
+    if args.album:
+        out_dir /= clean_filename(args.album)
+        # A compilation can have a different artist on every track.
+        cfg['Naming']['organize_by'] = 'none'
     naming_format = cfg['Naming'].get('naming_format', '{track_no}. {artist} - {title}')
     output_format = (args.output_format or cfg['Recording'].get('output_format', 'flac')).lower()
     if output_format not in ['m4a', 'mp3', 'flac']:
@@ -1807,6 +1816,7 @@ def main():
     current_track = None
     current_id = None
     last_progress_ms = 0
+    album_last_playing = None
     temp_file = None
     last_error_time = 0
     error_recovery_delay = 2
@@ -1852,11 +1862,27 @@ def main():
                         stop_event.set()
                         break
 
-                    if (
+                    playing_track = (
                         playback and playback.get('is_playing')
                         and playback.get('item')
                         and playback['item'].get('type', 'track') == 'track'
-                    ):
+                    )
+                    if args.album:
+                        if playing_track and playback['item']['album']['name'] != args.album:
+                            if album_last_playing is not None and isinstance(sp, MacOSSpotifyClient):
+                                try:
+                                    sp.pause()
+                                except RuntimeError as exc:
+                                    logging.warning(f'Could not pause Spotify after album end: {exc}')
+                            console.print('Album session ended: Spotify moved to a different album.')
+                            break
+                        if playing_track:
+                            album_last_playing = time.monotonic()
+                        elif album_last_playing is not None and time.monotonic() - album_last_playing >= ALBUM_IDLE_TIMEOUT:
+                            console.print('Album session ended: Spotify has been idle for 30 seconds.')
+                            break
+
+                    if playing_track:
                         track = playback['item']
                         track_id = track['id']
                         progress_ms = int(playback.get('progress_ms', 0))

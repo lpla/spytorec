@@ -153,7 +153,12 @@ PCM blocks to both the dashboard meters and FFmpeg. This avoids FFmpeg's
 AVFoundation packet loss with Loopback as well as the worse failure caused by
 opening the device through two capture APIs at once.
 
-Use `--format` to override the configured format for one session:
+Use `--format` to override the configured format for one session. For an
+unattended album, queue it in Spotify, run `python SpytoRec_v8.0.0.py --album
+"Album title"`, and start playback. Tracks go into a single album folder.
+Once the session starts, it ends when Spotify starts a different album or
+when no song is playing for 30 seconds. On macOS, the local Spotify adapter
+pauses playback if Spotify starts a different album.
 
 ---
 
